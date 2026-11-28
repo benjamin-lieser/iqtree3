@@ -26,18 +26,18 @@ use crate::{
 /// Trailing ones can be left out: MUTSEL, MUTSEL{pi_reg} and MUTSEL{pi_reg/mu_reg} use the defaults.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Parameters {
-    /// Strength of the generalized normal prior of the site frequencies (default 0.32), it divides its scales alpha
+    /// Strength of the generalized normal prior of the site frequencies (default 0.9), it divides its scales alpha
     pub pi_reg: f64,
-    /// Strength of the prior of the log exchangeabilities (default 9.67)
+    /// Strength of the prior of the log exchangeabilities (default 4.04)
     pub mu_reg: f64,
-    /// Strength of the prior of the log site rates, 1 / (2 sd^2) (default 2, sd 0.5, a placeholder), inf for no site
+    /// Strength of the prior of the log site rates, 1 / (2 sd^2) (default 3.47, sd 0.38), inf for no site
     /// rates
     pub rate_reg: f64,
 }
 
 impl Default for Parameters {
     fn default() -> Self {
-        Parameters { pi_reg: 0.32, mu_reg: 9.67, rate_reg: 2.0 }
+        Parameters { pi_reg: 0.9, mu_reg: 4.04, rate_reg: 3.47 }
     }
 }
 
@@ -51,7 +51,7 @@ impl Parameters {
         let usage = || {
             format!(
                 "invalid model {}: use MUTSEL{{pi_reg/mu_reg/rate_reg}}, trailing ones can be left out, e.g. MUTSEL, \
-                 MUTSEL{{0.32}}, MUTSEL{{0.32/9.67/2}} (pi_reg > 0, the strength of the site-frequency prior; mu_reg >= 0, that \
+                 MUTSEL{{0.9}}, MUTSEL{{0.9/4.04/3.47}} (pi_reg > 0, the strength of the site-frequency prior; mu_reg >= 0, that \
                  of the exchangeability prior; rate_reg > 0, that of the log site rates, inf for no site rates)",
                 model
             )
@@ -370,10 +370,10 @@ mod tests {
     #[test]
     fn model_string() {
         let parse = |s| Parameters::parse(s).map(|p| (p.pi_reg, p.mu_reg, p.rate_reg));
-        assert_eq!(parse("MUTSEL"), Ok((0.32, 9.67, 2.0)));
-        assert_eq!(parse(" mutsel "), Ok((0.32, 9.67, 2.0)));
-        assert_eq!(parse("MUTSEL{1.5}"), Ok((1.5, 9.67, 2.0)));
-        assert_eq!(parse("MUTSEL{1.5/0}"), Ok((1.5, 0.0, 2.0)));
+        assert_eq!(parse("MUTSEL"), Ok((0.9, 4.04, 3.47)));
+        assert_eq!(parse(" mutsel "), Ok((0.9, 4.04, 3.47)));
+        assert_eq!(parse("MUTSEL{1.5}"), Ok((1.5, 4.04, 3.47)));
+        assert_eq!(parse("MUTSEL{1.5/0}"), Ok((1.5, 0.0, 3.47)));
         assert_eq!(parse("MUTSEL{0.32, 5, 3}"), Ok((0.32, 5.0, 3.0)));
         assert_eq!(parse("MUTSEL{0.32/5/inf}"), Ok((0.32, 5.0, f64::INFINITY)));
         for bad in ["MUTSEL{}", "MUTSEL{0}", "MUTSEL{-1}", "MUTSEL{inf}", "MUTSEL{1/-1}", "MUTSEL{1/inf}", "MUTSEL{1/2/0}",
