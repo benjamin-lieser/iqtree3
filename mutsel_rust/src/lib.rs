@@ -2,6 +2,7 @@
 
 pub mod batch;
 pub mod data;
+mod gen_normal;
 mod helmert;
 pub mod hmc;
 mod hyperprior;
@@ -10,6 +11,7 @@ mod lbfgs;
 pub mod model;
 pub mod npz;
 pub mod optimization;
+mod pca;
 mod prior;
 
 use std::{io::Write, mem::MaybeUninit};
@@ -98,25 +100,42 @@ pub unsafe extern "C" fn rust_mutsel(
     let model_cstr = unsafe { std::ffi::CStr::from_ptr(model_str) };
     let model_str = model_cstr.to_str().unwrap();
 
-    // The prior is the default prior or the file in MUTSEL_PRIOR (see prior.rs), the hierarchical prior and the
-    // weight of the site-frequency prior are set in the model string
-    let model = ModelParameters::parse(model_str).unwrap_or_else(|e| panic!("{}", e));
     println!("Starting mutsel optimization");
-
-    // Posterior sampling of the site frequencies (their Helmert coordinates) with Mu and the branch lengths from EM
-    let (S, sqrt_pi, weights) = hmc::sample_internal(
-        parents,
-        branch_lengths,
-        alignment,
-        num_sites as usize,
-        num_leaves as usize,
-        crate::Verbosity::from_u8(verbose),
-        out_prefix,
-        model,
-        num_tree_draws as usize,
-        seed,
-    )
-    .unwrap();
+    let (S, sqrt_pi, weights) = if is_bayes_model(model_str) {
+        // MUTSEL_BAYES: posterior sampling of the site frequencies (their Helmert coordinates) with Mu and the
+        // branch lengths from SAEM. The prior is the default prior or the file in MUTSEL_PRIOR (see prior.rs), the
+        // hierarchical prior and the weight of the site-frequency prior are set in the model string
+        let model = ModelParameters::parse(model_str).unwrap_or_else(|e| panic!("{}", e));
+        hmc::sample_internal(
+            parents,
+            branch_lengths,
+            alignment,
+            num_sites as usize,
+            num_leaves as usize,
+            crate::Verbosity::from_u8(verbose),
+            out_prefix,
+            model,
+            num_tree_draws as usize,
+            seed,
+        )
+        .unwrap()
+    } else {
+        // MUTSEL: the joint MAP estimate of the generalized-normal model, the strengths of its priors set in the
+        // model string
+        let parameters = gen_normal::Parameters::parse(model_str).unwrap_or_else(|e| panic!("{}", e));
+        gen_normal::run(
+            parents,
+            branch_lengths,
+            alignment,
+            num_sites as usize,
+            num_leaves as usize,
+            crate::Verbosity::from_u8(verbose),
+            out_prefix,
+            parameters,
+            num_tree_draws as usize,
+        )
+        .unwrap()
+    };
 
     assert_eq!(S.len(), num_models);
     assert_eq!(weights.len(), num_models);
@@ -141,7 +160,15 @@ pub unsafe extern "C" fn rust_mutsel(
     io::restore_stdout_stderr(saved_stdout, saved_stderr, tee_handle);
 }
 
-/// Parameters of the model string MUTSEL{tau/rank/lambda} (case-insensitive name, ',' also separates them, but
+/// MUTSEL_BAYES (the Bayesian model, posterior sampling) rather than MUTSEL (the generalized-normal MAP model)
+fn is_bayes_model(model: &str) -> bool {
+    let model = model.trim();
+    model.len() >= BAYES_NAME.len() && model[..BAYES_NAME.len()].eq_ignore_ascii_case(BAYES_NAME)
+}
+
+const BAYES_NAME: &str = "MUTSEL_BAYES";
+
+/// Parameters of the model string MUTSEL_BAYES{tau/rank/lambda} (case-insensitive name, ',' also separates them, but
 /// needs quotes in a shell). Trailing ones can be left out: MUTSEL, MUTSEL{tau} and MUTSEL{tau/rank} use the defaults.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelParameters {
@@ -170,17 +197,17 @@ impl ModelParameters {
         let model = model.trim();
         let usage = || {
             format!(
-                "invalid model {}: use MUTSEL{{tau/rank/lambda}}, trailing ones can be left out, e.g. MUTSEL, MUTSEL{{1000}}, \
-                 MUTSEL{{1000/3/0.5}} (tau >= 0, 0 to learn the prior from the alignment alone, inf to keep it fixed; \
+                "invalid model {}: use MUTSEL_BAYES{{tau/rank/lambda}}, trailing ones can be left out, e.g. MUTSEL_BAYES, \
+                 MUTSEL_BAYES{{1000}}, MUTSEL_BAYES{{1000/3/0.5}} (tau >= 0, 0 to learn the prior from the alignment alone, inf to keep it fixed; \
                  rank 0 to 19; lambda > 0, the power of the site-frequency prior)",
                 model
             )
         };
         let mut parameters = ModelParameters::default();
-        if model.len() < 6 || !model[..6].eq_ignore_ascii_case("MUTSEL") {
+        if !is_bayes_model(model) {
             return Err(usage());
         }
-        let rest = &model[6..];
+        let rest = &model[BAYES_NAME.len()..];
         if rest.is_empty() {
             return Ok(parameters);
         }
@@ -239,21 +266,34 @@ mod tests {
     #[test]
     fn model_string() {
         let parse = |s| ModelParameters::parse(s).map(|p| (p.prior_strength, p.prior_rank, p.site_frequency_weight));
-        assert_eq!(parse("MUTSEL"), Ok((1000.0, 3, 1.0)));
-        assert_eq!(parse(" mutsel "), Ok((1000.0, 3, 1.0)));
-        assert_eq!(parse("MUTSEL{100}"), Ok((100.0, 3, 1.0)));
-        assert_eq!(parse("MUTSEL{2.5e3, 5}"), Ok((2500.0, 5, 1.0)));
-        assert_eq!(parse("MUTSEL{inf}"), Ok((f64::INFINITY, 3, 1.0)));
-        assert_eq!(parse("MUTSEL{1000,19}"), Ok((1000.0, 19, 1.0)));
-        assert_eq!(parse("MUTSEL{300/0}"), Ok((300.0, 0, 1.0)));
-        assert_eq!(parse("MUTSEL{0}"), Ok((0.0, 3, 1.0)));
-        assert_eq!(parse("MUTSEL{inf/5}"), Ok((f64::INFINITY, 5, 1.0)));
-        assert_eq!(parse("MUTSEL{1000/3/0.5}"), Ok((1000.0, 3, 0.5)));
-        assert_eq!(parse("MUTSEL{inf,3,2}"), Ok((f64::INFINITY, 3, 2.0)));
-        for bad in ["MUTSEL{}", "MUTSEL{-1}", "MUTSEL{-inf}", "MUTSEL{nan}", "MUTSEL{1000,20}", "MUTSEL{1000/3/0}",
-                    "MUTSEL{1000/3/-1}", "MUTSEL{1000/3/inf}", "MUTSEL{1000/3/1/1}", "MUTSEL{1000//0.5}", "MUTSEL{1000,-3}",
-                    "MUTSEL{1000", "MUTSEL+G4", "LG"] {
+        assert_eq!(parse("MUTSEL_BAYES"), Ok((1000.0, 3, 1.0)));
+        assert_eq!(parse(" mutsel_bayes "), Ok((1000.0, 3, 1.0)));
+        assert_eq!(parse("MUTSEL_BAYES{100}"), Ok((100.0, 3, 1.0)));
+        assert_eq!(parse("MUTSEL_BAYES{2.5e3, 5}"), Ok((2500.0, 5, 1.0)));
+        assert_eq!(parse("MUTSEL_BAYES{inf}"), Ok((f64::INFINITY, 3, 1.0)));
+        assert_eq!(parse("MUTSEL_BAYES{1000,19}"), Ok((1000.0, 19, 1.0)));
+        assert_eq!(parse("MUTSEL_BAYES{300/0}"), Ok((300.0, 0, 1.0)));
+        assert_eq!(parse("MUTSEL_BAYES{0}"), Ok((0.0, 3, 1.0)));
+        assert_eq!(parse("MUTSEL_BAYES{inf/5}"), Ok((f64::INFINITY, 5, 1.0)));
+        assert_eq!(parse("MUTSEL_BAYES{1000/3/0.5}"), Ok((1000.0, 3, 0.5)));
+        assert_eq!(parse("MUTSEL_BAYES{inf,3,2}"), Ok((f64::INFINITY, 3, 2.0)));
+        for bad in ["MUTSEL_BAYES{}", "MUTSEL_BAYES{-1}", "MUTSEL_BAYES{-inf}", "MUTSEL_BAYES{nan}", "MUTSEL_BAYES{1000,20}", "MUTSEL_BAYES{1000/3/0}",
+                    "MUTSEL_BAYES{1000/3/-1}", "MUTSEL_BAYES{1000/3/inf}", "MUTSEL_BAYES{1000/3/1/1}", "MUTSEL_BAYES{1000//0.5}", "MUTSEL_BAYES{1000,-3}",
+                    "MUTSEL_BAYES{1000", "MUTSEL_BAYES+G4", "LG"] {
             assert!(parse(bad).is_err(), "{} parsed", bad);
         }
+    }
+
+    #[test]
+    fn mutsel_is_the_map_model_and_mutsel_bayes_the_bayesian_one() {
+        for bayes in ["MUTSEL_BAYES", "mutsel_bayes{1000}", " MUTSEL_BAYES{inf/3} "] {
+            assert!(super::is_bayes_model(bayes), "{}", bayes);
+        }
+        for map in ["MUTSEL", "MUTSEL{1.0/3.78/inf}", "mutsel{0.32}"] {
+            assert!(!super::is_bayes_model(map), "{}", map);
+            assert!(crate::gen_normal::Parameters::parse(map).is_ok(), "{}", map);
+            assert!(ModelParameters::parse(map).is_err(), "{}", map);
+        }
+        assert!(crate::gen_normal::Parameters::parse("MUTSEL_BAYES").is_err());
     }
 }

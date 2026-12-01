@@ -184,6 +184,14 @@ impl LogpError for SiteLogpError {
 }
 
 /// Appends the prior mean of the log site rate to a position of only Helmert coordinates, if site rates are sampled
+/// MUTSEL_SITE_RATE_SD_FIXED: the sd of the log site rates fixed at this value (> 0) instead of the prior file's,
+/// and never refitted by EM / SAEM (neither by MUTSEL_SITE_RATE_FIT nor by the hierarchical prior)
+fn fixed_site_rate_sd() -> Option<f64> {
+    let sd = std::env::var("MUTSEL_SITE_RATE_SD_FIXED").ok()?.trim().parse::<f64>().expect("MUTSEL_SITE_RATE_SD_FIXED must be a number");
+    assert!(sd > 0.0, "MUTSEL_SITE_RATE_SD_FIXED must be > 0 (a prior with site_rate_sd 0 has no site rates)");
+    Some(sd)
+}
+
 fn with_initial_log_rate(mut position: Vec<f64>, site_rate_prior: Option<SiteRatePrior>) -> Vec<f64> {
     if let Some(prior) = site_rate_prior {
         if position.len() == NUM_COORDINATES {
@@ -1165,7 +1173,8 @@ fn mean_substitution_rate(Mu: &SMatrix<f64, 20, 20>, log_pi_samples: &[Vec<SVect
 /// M-step: maximizes the log likelihood averaged over the posterior samples of the site frequencies (and site
 /// rates, if site_rate_samples are given for the same samples) plus the log prior of the exchangeabilities,
 /// with the rate normalization fixed. The log exchangeabilities log_S and the
-/// branch lengths are updated in place. Returns the averaged log likelihood at the optimum.
+/// branch lengths are updated in place. sample_weights [sample][site] (mean 1 over the samples of a site) weight the
+/// samples of the Laplace E-step with importance weights. Returns the averaged log likelihood at the optimum.
 fn m_step(
     parents: &[i32],
     columns: &[&[u8]],
@@ -1178,6 +1187,7 @@ fn m_step(
     max_iterations: usize,
     verbosity: Verbosity,
     site_weights: &[f64],
+    sample_weights: Option<&[Vec<f64>]>,
 ) -> f64 {
     // L-BFGS on the deterministic objective (given the samples), stopped once an iteration improves it by less
     // than this relative to its value. It starts at the previous Mu and branch lengths and never ends worse.
@@ -1197,6 +1207,9 @@ fn m_step(
         let mut grad_Mu = SMatrix::<f64, 20, 20>::zeros();
         let mut grad_branch_lengths = vec![0.0; num_branches];
         for (k, log_pi) in log_pi_samples.iter().enumerate() {
+            // With importance weights (Laplace E-step) every sample k has its own weight per site, with mean 1 over k
+            let weighted: Option<Vec<f64>> =
+                sample_weights.map(|w| w[k].iter().zip(site_weights).map(|(a, b)| a * b).collect());
             let result = batch::log_likelihood_and_gradients(
                 parents,
                 columns,
@@ -1205,7 +1218,7 @@ fn m_step(
                 &branch_lengths,
                 batch::RateScaling::Fixed(rate_scaling),
                 site_rate_samples.map(|rates| rates[k].as_slice()),
-                Some(site_weights),
+                Some(weighted.as_deref().unwrap_or(site_weights)),
             );
             log_likelihood += result.log_likelihood / num_samples;
             grad_Mu += result.grad_Mu / num_samples;
@@ -1400,6 +1413,159 @@ fn tree_draw_models(
     (S, sqrt_pi, weights, indices, log_liks)
 }
 
+/// E-step of the Monte Carlo EM (MUTSEL_ESTEP): NUTS draws from the persistent chains (nuts, the default), or draws
+/// from the Laplace approximation of every site's posterior (laplace), optionally reweighted to the posterior with
+/// importance weights (laplace_is). fixed_draws (MUTSEL_LAPLACE_FIXED_DRAWS, 1 by default) uses the same standard
+/// normal draws in every EM iteration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EStep {
+    Nuts,
+    Laplace { importance: bool, fixed_draws: bool },
+}
+
+fn e_step_mode() -> EStep {
+    let fixed_draws = env_or("MUTSEL_LAPLACE_FIXED_DRAWS", 1u8) != 0;
+    match std::env::var("MUTSEL_ESTEP").as_deref() {
+        Err(_) | Ok("nuts") => EStep::Nuts,
+        Ok("laplace") => EStep::Laplace { importance: false, fixed_draws },
+        Ok("laplace_is") => EStep::Laplace { importance: true, fixed_draws },
+        Ok(other) => panic!("MUTSEL_ESTEP={other}: use nuts, laplace or laplace_is"),
+    }
+}
+
+/// Result of laplace_e_step
+struct LaplaceDraws {
+    /// num_samples draws per site in thinned_draws (the other fields are not filled)
+    samples: Vec<SiteSamples>,
+    /// The mode of every site
+    modes: Vec<Vec<f64>>,
+    /// Importance weights [sample][site] with mean 1 over the samples of a site, if requested
+    weights: Option<Vec<Vec<f64>>>,
+}
+
+/// Laplace E-step: for every site the mode of its posterior (L-BFGS from init[site]) and the inverse of the negative
+/// Hessian there (SiteLogp::preconditioner), and num_samples draws mode + L z from this Gaussian in antithetic pairs
+/// (z, -z), so that their mean is the mode. With importance, every draw gets the self-normalized importance weight
+/// p(x) / N(x; mode, L L^T) (mean 1 over the draws of a site), which corrects the M-step towards the exact posterior
+/// as far as the draws allow. The draws only depend on seed and the site.
+fn laplace_e_step(
+    shared: &Arc<SharedModel>,
+    tree: &Arc<Tree>,
+    alignment: &[u8],
+    num_leaves: usize,
+    init: &[Vec<f64>],
+    num_samples: usize,
+    seed: u64,
+    importance: bool,
+    site_weights: &[f64],
+    verbosity: Verbosity,
+    label: &str,
+) -> LaplaceDraws {
+    let start = std::time::Instant::now();
+    let dim = shared.dim();
+    let num_failed = AtomicUsize::new(0);
+    let per_site: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..init.len())
+        .into_par_iter()
+        .map(|site| {
+            let mut logp = new_site_logp(shared, tree, alignment, num_leaves, site);
+            let (center, L) = match logp.preconditioner(&init[site]) {
+                Some(precond) => (precond.center.clone(), precond.L.clone()),
+                None => {
+                    // The posterior is not finite around the start: unit covariance there, the importance
+                    // weights (if any) correct for it
+                    num_failed.fetch_add(1, Ordering::Relaxed);
+                    (DVector::from_column_slice(&init[site]), DMatrix::identity(dim, dim))
+                }
+            };
+            let mut rng = ChaCha8Rng::seed_from_u64(seed ^ (site as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut uniform = || ((nuts_rs::rand::Rng::next_u64(&mut rng) >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+            let mut draws = Vec::with_capacity(num_samples * dim);
+            let mut log_weights = Vec::with_capacity(num_samples);
+            let mut z = DVector::<f64>::zeros(dim);
+            let mut gradient = vec![0.0; dim];
+            for k in 0..num_samples {
+                if k % 2 == 0 {
+                    // Box-Muller
+                    for i in 0..dim {
+                        let (u1, u2) = (uniform(), uniform());
+                        z[i] = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+                    }
+                } else {
+                    z.neg_mut();
+                }
+                let x = &center + &L * &z;
+                if importance {
+                    // log p(x) - log N(x; center, L L^T) up to a constant of the site
+                    log_weights.push(logp.logp_x(x.as_slice(), &mut gradient).map_or(f64::NEG_INFINITY, |l| l + 0.5 * z.norm_squared()));
+                }
+                draws.extend_from_slice(x.as_slice());
+            }
+            let weights = if importance {
+                let norm = log_sum_exp(log_weights.iter().copied());
+                log_weights.iter().map(|w| (w - norm).exp() * num_samples as f64).collect()
+            } else {
+                vec![]
+            };
+            (draws, center.as_slice().to_vec(), weights)
+        })
+        .collect();
+
+    let mut samples = Vec::with_capacity(per_site.len());
+    let mut modes = Vec::with_capacity(per_site.len());
+    let mut site_sample_weights = Vec::with_capacity(per_site.len());
+    for (draws, mode, weights) in per_site {
+        samples.push(SiteSamples {
+            dim,
+            thinned_draws: draws,
+            mean_pi: SVector::zeros(),
+            mean_site_rate: 1.0,
+            mean_flux: SMatrix::zeros(),
+            num_draws: num_samples,
+            ess: f64::NAN,
+            num_divergences: 0,
+            step_size: 0.0,
+            mean_num_steps: 0.0,
+            proposal: None,
+            bridge_draws: vec![],
+            log_marginal: f64::NAN,
+        });
+        modes.push(mode);
+        site_sample_weights.push(weights);
+    }
+    let weights = importance.then(|| {
+        (0..num_samples).map(|k| site_sample_weights.iter().map(|w| w[k]).collect::<Vec<f64>>()).collect::<Vec<_>>()
+    });
+    if verbosity.should_print(Verbosity::Min) {
+        let ess_note = match &weights {
+            Some(_) => {
+                // ESS of the importance weights as a fraction of the draws, over the columns
+                let ess: Vec<f64> = site_sample_weights
+                    .iter()
+                    .map(|w| w.iter().sum::<f64>().powi(2) / w.iter().map(|w| w * w).sum::<f64>() / num_samples as f64)
+                    .collect();
+                let mut ess: Vec<f64> = repeat_by_counts(&ess, site_weights).collect();
+                ess.sort_by(|a, b| a.total_cmp(b));
+                format!(
+                    ", ESS of the importance weights / draws median {:.3}, 5% quantile {:.3}, 1% quantile {:.3}",
+                    ess[ess.len() / 2],
+                    ess[ess.len() / 20],
+                    ess[ess.len() / 100]
+                )
+            }
+            None => String::new(),
+        };
+        println!(
+            "MUTSEL HMC {}: Laplace E-step done in {:.1}s, {} draws per site, {} sites without a finite Laplace approximation{}",
+            label,
+            start.elapsed().as_secs_f64(),
+            num_samples,
+            num_failed.load(Ordering::Relaxed),
+            ess_note
+        );
+    }
+    LaplaceDraws { samples, modes, weights }
+}
+
 /// Mu, the global rate normalization and the branch lengths the final sampling is conditioned on
 struct FittedModel {
     log_S: Vec<f64>,
@@ -1459,6 +1625,10 @@ fn fit_with_em(
     site_weights: &[f64],
 ) -> FittedModel {
     let mut site_rate_prior = prior.site_rate;
+    let estep = e_step_mode();
+    if verbosity.should_print(Verbosity::Min) {
+        println!("MUTSEL HMC: E-step {:?} (MUTSEL_ESTEP=nuts, laplace or laplace_is; MUTSEL_LAPLACE_FIXED_DRAWS=0 for new draws in every iteration)", estep);
+    }
     let num_columns: f64 = site_weights.iter().sum();
     let shared_model = |Mu: &SMatrix<f64, 20, 20>, rate_scaling: f64, prior: &Arc<Prior>, site_rate_prior: Option<SiteRatePrior>| {
         Arc::new(
@@ -1505,24 +1675,38 @@ fn fit_with_em(
         let shared = shared_model(&old_Mu, rate_scaling, &current_prior, site_rate_prior);
         let tree = Arc::new(Tree::new(parents, &branch_lengths));
         let em_settings = em.hmc_settings(&settings, iteration);
-        let site_samples = sample_sites_persistent(
-            &mut chains,
-            &shared,
-            &tree,
-            alignment,
-            num_leaves,
-            &positions,
-            &em_settings,
-            em.num_burn_in,
-            verbosity,
-            &label,
-        );
-
-        // The last draw, which is the last thinned draw, for the final sampling
-        positions = site_samples
-            .iter()
-            .map(|s| s.thinned_draws[(em.num_samples - 1) * s.dim..].to_vec())
-            .collect();
+        // sample_weights [sample][site]: importance weights of the Laplace draws (MUTSEL_ESTEP=laplace_is), else None
+        let (site_samples, sample_weights) = match estep {
+            EStep::Nuts => {
+                let site_samples = sample_sites_persistent(
+                    &mut chains,
+                    &shared,
+                    &tree,
+                    alignment,
+                    num_leaves,
+                    &positions,
+                    &em_settings,
+                    em.num_burn_in,
+                    verbosity,
+                    &label,
+                );
+                // The last draw, which is the last thinned draw, for the final sampling
+                positions = site_samples
+                    .iter()
+                    .map(|s| s.thinned_draws[(em.num_samples - 1) * s.dim..].to_vec())
+                    .collect();
+                (site_samples, None)
+            }
+            EStep::Laplace { importance, fixed_draws } => {
+                // Common random numbers: the same standard normal draws in every iteration, so that the E-step is a
+                // deterministic function of Mu, the branch lengths and the prior
+                let seed = if fixed_draws { settings.seed } else { em_settings.seed };
+                let laplace = laplace_e_step(&shared, &tree, alignment, num_leaves, &positions, em.num_samples, seed, importance, site_weights, verbosity, &label);
+                // The modes start the next E-step (and the final sampling)
+                positions = laplace.modes;
+                (laplace.samples, laplace.weights)
+            }
+        };
 
         // The last thinned draws are the furthest from the chain starts
         let (mstep_samples, mstep_iterations) = em.mstep_schedule(iteration);
@@ -1531,15 +1715,18 @@ fn fit_with_em(
         let coordinate_samples =
             learn.map(|_| thinned_coordinates(&site_samples, em.num_samples - mstep_samples, em.num_samples));
         drop(site_samples);
-        if let Some(rates) = &site_rate_samples {
+        if fixed_site_rate_sd().is_none() && let Some(rates) = &site_rate_samples {
             if verbosity.should_print(Verbosity::Min) {
                 print_site_rate_summary(&label, rates.iter().flat_map(|r| repeat_by_counts(r, site_weights)));
             }
             if let Some(hyperprior) = &hyperprior {
-                let mstep_rates = &rates[em.num_samples - mstep_samples..];
-                let fitted = hyperprior.fit_site_rate(
-                    mstep_rates.iter().flat_map(|r| r.iter().zip(site_weights).map(|(r, w)| (r.ln(), w / mstep_samples as f64))),
-                );
+                let first = em.num_samples - mstep_samples;
+                let fitted = hyperprior.fit_site_rate((first..em.num_samples).flat_map(|k| {
+                    let sample_weights = &sample_weights;
+                    rates[k].iter().zip(site_weights).enumerate().map(move |(s, (r, w))| {
+                        (r.ln(), w / mstep_samples as f64 * sample_weights.as_ref().map_or(1.0, |sw| sw[k][s]))
+                    })
+                }));
                 if verbosity.should_print(Verbosity::Min) {
                     println!(
                         "MUTSEL HMC prior M-step: sd of the log site rates {:.4} (was {:.4}, hyperprior {:.4})",
@@ -1550,7 +1737,10 @@ fn fit_with_em(
                 }
                 site_rate_prior = fitted;
             } else if fit_site_rate_sd {
-                let fitted = SiteRatePrior::fit_weighted(rates.iter().flat_map(|r| r.iter().zip(site_weights).map(|(r, w)| (r.ln(), *w))));
+                let fitted = SiteRatePrior::fit_weighted(rates.iter().enumerate().flat_map(|(k, r)| {
+                    let sample_weights = &sample_weights;
+                    r.iter().zip(site_weights).enumerate().map(move |(s, (r, w))| (r.ln(), w * sample_weights.as_ref().map_or(1.0, |sw| sw[k][s])))
+                }));
                 if verbosity.should_print(Verbosity::Min) {
                     println!(
                         "MUTSEL HMC M-step: sd of the log site rates {:.4} (was {:.4})",
@@ -1565,9 +1755,15 @@ fn fit_with_em(
             (learned_gmm.as_mut(), &hyperprior, &coordinate_samples, learn)
         {
             // points: mstep_samples per pattern, in the order of the patterns
+            let first = em.num_samples - mstep_samples;
             let point_weights: Vec<f64> = site_weights
                 .iter()
-                .flat_map(|&w| std::iter::repeat(w / mstep_samples as f64).take(mstep_samples))
+                .enumerate()
+                .flat_map(|(s, &w)| {
+                    let sample_weights = &sample_weights;
+                    (first..em.num_samples)
+                        .map(move |k| w / mstep_samples as f64 * sample_weights.as_ref().map_or(1.0, |sw| sw[k][s]))
+                })
                 .collect();
             let report = gmm.fit(points, &point_weights, hyperprior, settings.max_iterations);
             current_prior = Arc::new(Prior {
@@ -1591,6 +1787,7 @@ fn fit_with_em(
             mstep_iterations,
             verbosity,
             site_weights,
+            sample_weights.as_deref().map(|w| &w[em.num_samples - mstep_samples..]),
         );
 
         let new_Mu = Mu(&log_S);
@@ -1649,6 +1846,465 @@ fn fit_with_em(
     }
 }
 
+/// Settings of the stochastic approximation EM (MUTSEL_SAEM=1), which replaces the Monte Carlo EM of fit_with_em
+#[derive(Debug, Clone, Copy)]
+pub struct SaemSettings {
+    /// Maximum number of iterations (E-step and M-step)
+    pub iterations: usize,
+    /// NUTS draws per site in every E-step after the first; the last one is the site's state of the iteration
+    pub draws: usize,
+    /// Minimum number of iterations of the warm-up phase, whose M-steps use the states of only the last warmup_window
+    /// iterations. The warm-up ends once the tree length has stopped drifting (see warmup_done), at the latest after
+    /// max_warmup iterations: averaging over the states of older iterations damps the remaining movement of Mu and the
+    /// branch lengths, so ending it early freezes the fit short of the fixed point
+    pub warmup: usize,
+    pub max_warmup: usize,
+    /// Number of the last iterations whose tree lengths the linear trend of warmup_done is fitted to
+    pub trend_window: usize,
+    /// Number of the last iterations whose site states the M-step averages over during the warm-up
+    pub warmup_window: usize,
+    /// After the warm-up the window grows by one state per iteration up to this size (the stochastic approximation
+    /// with step size 1/k over the states since the warm-up, truncated to the last max_window)
+    pub max_window: usize,
+    /// Maximum number of L-BFGS iterations of the M-step of Mu and the branch lengths (warm-started)
+    pub mstep_iterations: usize,
+    /// Maximum number of L-BFGS iterations of the M-step of the learned prior (warm-started)
+    pub prior_iterations: usize,
+    /// SAEM stops once the window is full and the tree length changed by less than this fraction over the last
+    /// `tol_window` iterations
+    pub tree_length_tolerance: f64,
+    pub tol_window: usize,
+    /// Draws per site of every warm-up E-step for the Newton step on the tree length scale (tree_scale_step) after
+    /// the M-step, 0 without it
+    pub newton_draws: usize,
+    /// Site states per iteration: the last `samples` thinned draws of every E-step each become a state, so the M-step
+    /// averages over window * samples draws per site. Few draws per site bias the M-step fixed point (shorter long
+    /// branches, like Monte Carlo EM with 2 samples), so the warm-up needs several
+    pub samples: usize,
+}
+
+impl SaemSettings {
+    /// The default fit of MUTSEL_BAYES; None (Monte Carlo EM instead) with MUTSEL_SAEM=0. Reads MUTSEL_SAEM_ITERATIONS, MUTSEL_SAEM_DRAWS, MUTSEL_SAEM_WARMUP,
+    /// MUTSEL_SAEM_MAX_WARMUP, MUTSEL_SAEM_TREND_WINDOW, MUTSEL_SAEM_WARMUP_WINDOW, MUTSEL_SAEM_WINDOW, MUTSEL_SAEM_MSTEP_ITERATIONS, MUTSEL_SAEM_PRIOR_ITERATIONS,
+    /// MUTSEL_SAEM_TOL, MUTSEL_SAEM_TOL_WINDOW and MUTSEL_SAEM_NEWTON (draws per site of the Newton step on the tree
+    /// length scale during the warm-up, 0 = off).
+    pub fn from_env() -> Option<SaemSettings> {
+        if env_or("MUTSEL_SAEM", 1u8) == 0 {
+            return None;
+        }
+        let settings = SaemSettings {
+            iterations: env_or("MUTSEL_SAEM_ITERATIONS", 150),
+            draws: env_or("MUTSEL_SAEM_DRAWS", 10),
+            warmup: env_or("MUTSEL_SAEM_WARMUP", 20),
+            max_warmup: env_or("MUTSEL_SAEM_MAX_WARMUP", 100),
+            trend_window: env_or("MUTSEL_SAEM_TREND_WINDOW", 20),
+            warmup_window: env_or("MUTSEL_SAEM_WARMUP_WINDOW", 2),
+            max_window: env_or("MUTSEL_SAEM_WINDOW", 2),
+            mstep_iterations: env_or("MUTSEL_SAEM_MSTEP_ITERATIONS", 5),
+            prior_iterations: env_or("MUTSEL_SAEM_PRIOR_ITERATIONS", 20),
+            tree_length_tolerance: env_or("MUTSEL_SAEM_TOL", 0.005),
+            tol_window: env_or("MUTSEL_SAEM_TOL_WINDOW", 10),
+            newton_draws: env_or("MUTSEL_SAEM_NEWTON", 0),
+            samples: env_or("MUTSEL_SAEM_SAMPLES", 4),
+        };
+        assert!(settings.samples >= 1 && settings.samples <= settings.draws, "MUTSEL_SAEM_SAMPLES must be between 1 and MUTSEL_SAEM_DRAWS");
+        assert!(settings.draws >= 1 && settings.warmup_window >= 1 && settings.max_window >= 1, "MUTSEL_SAEM_*: draws and windows must be at least 1");
+        Some(settings)
+    }
+
+    /// Number of the last site states the M-step of iteration (0-based) averages over, given the iteration at which
+    /// the warm-up ended (None while it lasts)
+    fn window(&self, iteration: usize, averaging_start: Option<usize>) -> usize {
+        match averaging_start {
+            None => self.warmup_window.min(iteration + 1),
+            Some(start) => (self.warmup_window + iteration + 1 - start).min(self.max_window),
+        }
+    }
+
+    /// Relative change of the tree length over tol_window iterations projected from the least-squares slope of the
+    /// last trend_window tree lengths (None with fewer)
+    fn projected_drift(&self, tree_lengths: &[f64]) -> Option<f64> {
+        let n = self.trend_window.max(2);
+        if tree_lengths.len() < n {
+            return None;
+        }
+        let y = &tree_lengths[tree_lengths.len() - n..];
+        let x_mean = (n as f64 - 1.0) / 2.0;
+        let y_mean = y.iter().sum::<f64>() / n as f64;
+        let (mut sxy, mut sxx) = (0.0, 0.0);
+        for (i, v) in y.iter().enumerate() {
+            let dx = i as f64 - x_mean;
+            sxy += dx * (v - y_mean);
+            sxx += dx * dx;
+        }
+        Some((sxy / sxx * self.tol_window as f64 / y_mean).abs())
+    }
+
+    /// Whether the warm-up ends before iteration (0-based), given the tree lengths of the iterations so far: after at
+    /// least `warmup` iterations once the projected drift is below the tolerance, at the latest after max_warmup
+    fn warmup_done(&self, iteration: usize, tree_lengths: &[f64]) -> bool {
+        iteration >= self.max_warmup.max(self.warmup)
+            || (iteration >= self.warmup && self.projected_drift(tree_lengths).is_some_and(|d| d < self.tree_length_tolerance))
+    }
+
+    /// NUTS settings of an E-step: `draws` draws per site after the tuning of the first, keeping the last one
+    fn hmc_settings(&self, settings: &HmcSettings, em: &EmSettings, iteration: usize) -> HmcSettings {
+        HmcSettings {
+            num_tune: em.num_tune,
+            num_draws: self.draws as u64,
+            target_ess: 0,
+            max_draws: self.draws as u64,
+            num_output_samples: self.newton_draws.max(self.samples).clamp(1, self.draws),
+            seed: settings.seed.wrapping_add(iteration as u64 + 1),
+            marginal: false,
+            map_metric: settings.map_metric,
+            ess_on_flux: false,
+            continue_chains: false,
+        }
+    }
+}
+
+/// The site state of one SAEM iteration: log pi (up to a constant), the site rate and the Helmert coordinates of
+/// every pattern
+struct SiteState {
+    log_pi: Vec<SVector<f64, 20>>,
+    site_rates: Option<Vec<f64>>,
+    coordinates: Vec<SVector<f64, NUM_COORDINATES>>,
+}
+
+/// Result of tree_scale_step
+struct TreeScaleStep {
+    /// Factor the branch lengths are multiplied with (1 if no step)
+    factor: f64,
+    /// Estimated change of the marginal log likelihood from the parameters of the E-step to the M-step result, and
+    /// to the M-step result with the scaled branch lengths
+    gain_mstep: f64,
+    gain_scaled: f64,
+    /// Median over the sites of the effective sample size of the importance weights at the chosen factor / draws
+    median_ess: f64,
+}
+
+/// Newton step of the marginal log likelihood along the overall scale of the branch lengths. EM converges slowly along
+/// this direction: the site posteriors absorb most of a change of the tree length, so the M-step, which keeps the
+/// posteriors of the E-step fixed, moves the tree length only by a small fraction of the way. The marginal log
+/// likelihood relative to the parameters of the E-step (Mu_old, scale_old, branch_old, at which the draws were made)
+/// is estimated by importance sampling per site, log p(y_s | theta) - log p(y_s | theta_old) = log mean_k
+/// p(y_s | x_k, theta) / p(y_s | x_k, theta_old), at the M-step result with the branch lengths times exp(u) for
+/// u = -h, 0, h. The maximum of the parabola through these (at most a factor max_factor away) is taken if its
+/// estimate is better than u = 0.
+#[allow(clippy::too_many_arguments)]
+fn tree_scale_step(
+    parents: &[i32],
+    columns: &[&[u8]],
+    Mu_old: &SMatrix<f64, 20, 20>,
+    scale_old: f64,
+    branch_old: &[f64],
+    Mu_new: &SMatrix<f64, 20, 20>,
+    scale_new: f64,
+    branch_new: &[f64],
+    log_pi_draws: &[Vec<SVector<f64, 20>>],
+    site_rate_draws: Option<&[Vec<f64>]>,
+    site_weights: &[f64],
+) -> TreeScaleStep {
+    const H: f64 = 0.1;
+    let max_u = 1.25f64.ln();
+    let num_draws = log_pi_draws.len();
+    let num_sites = site_weights.len();
+    let site_lls = |Mu: &SMatrix<f64, 20, 20>, scale: f64, branch_lengths: &[f64]| -> Vec<Vec<f64>> {
+        (0..num_draws)
+            .map(|k| {
+                batch::site_log_likelihoods(parents, columns, Mu, &log_pi_draws[k], branch_lengths, scale, site_rate_draws.map(|r| r[k].as_slice()))
+            })
+            .collect()
+    };
+    let old = site_lls(Mu_old, scale_old, branch_old);
+    // log importance weights [draw][site] at the branch lengths branch_new * exp(u)
+    let log_weights = |u: f64| -> Vec<Vec<f64>> {
+        let scaled: Vec<f64> = branch_new.iter().map(|b| b * u.exp()).collect();
+        let new = site_lls(Mu_new, scale_new, &scaled);
+        new.iter().zip(&old).map(|(n, o)| n.iter().zip(o).map(|(a, b)| a - b).collect()).collect()
+    };
+    let gain = |lw: &[Vec<f64>]| -> f64 {
+        batch::deterministic_sum(num_sites, 0.0, |site| {
+            let m = lw.iter().map(|w| w[site]).fold(f64::NEG_INFINITY, f64::max);
+            let mean = lw.iter().map(|w| (w[site] - m).exp()).sum::<f64>() / num_draws as f64;
+            site_weights[site] * (m + mean.ln())
+        })
+    };
+    let median_ess = |lw: &[Vec<f64>]| -> f64 {
+        let mut ess: Vec<f64> = (0..num_sites)
+            .map(|site| {
+                let m = lw.iter().map(|w| w[site]).fold(f64::NEG_INFINITY, f64::max);
+                let w: Vec<f64> = lw.iter().map(|w| (w[site] - m).exp()).collect();
+                w.iter().sum::<f64>().powi(2) / w.iter().map(|x| x * x).sum::<f64>() / num_draws as f64
+            })
+            .collect();
+        ess.sort_by(f64::total_cmp);
+        ess[num_sites / 2]
+    };
+    let lw0 = log_weights(0.0);
+    let (f0, fm, fp) = (gain(&lw0), gain(&log_weights(-H)), gain(&log_weights(H)));
+    let curvature = (fp - 2.0 * f0 + fm) / (H * H);
+    let slope = (fp - fm) / (2.0 * H);
+    let u = if curvature < 0.0 {
+        (-slope / curvature).clamp(-max_u, max_u)
+    } else if fp.max(fm) > f0 {
+        max_u.copysign(fp - fm)
+    } else {
+        0.0
+    };
+    let no_step = TreeScaleStep { factor: 1.0, gain_mstep: f0, gain_scaled: f0, median_ess: median_ess(&lw0) };
+    if u == 0.0 || !u.is_finite() {
+        return no_step;
+    }
+    let lw = log_weights(u);
+    let f = gain(&lw);
+    if !(f > f0) {
+        return no_step;
+    }
+    TreeScaleStep { factor: u.exp(), gain_mstep: f0, gain_scaled: f, median_ess: median_ess(&lw) }
+}
+
+/// Mu and the branch lengths with stochastic approximation EM (MUTSEL_SAEM=1) instead of fit_with_em: every
+/// iteration continues the persistent site chains by only saem.draws draws and keeps the last draw as the site's
+/// state, and the M-step averages the log likelihood over the states of the last window(iteration) iterations
+/// (warm-started L-BFGS with at most saem.mstep_iterations iterations). During the warm-up the window is short, so
+/// Mu and the branch lengths move quickly; afterwards it grows by one state per iteration up to saem.max_window,
+/// which averages the Monte Carlo noise over the iterations instead of within an E-step. The fixed point is the one
+/// of fit_with_em. The learned prior and the sd of the site rates are fitted to the states of the same window.
+fn fit_with_saem(
+    parents: &[i32],
+    branch_lengths: &[f64],
+    alignment: &[u8],
+    num_leaves: usize,
+    verbosity: Verbosity,
+    settings: &HmcSettings,
+    em: &EmSettings,
+    saem: &SaemSettings,
+    prior: &Arc<Prior>,
+    fit_site_rate_sd: bool,
+    learn: Option<LearnSettings>,
+    site_weights: &[f64],
+    init_map: Option<MapEstimate>,
+) -> FittedModel {
+    let start = std::time::Instant::now();
+    let mut site_rate_prior = prior.site_rate;
+    let num_columns: f64 = site_weights.iter().sum();
+    let hyperprior = learn.map(|settings| Hyperprior::new(prior, settings.strength));
+    let mut learned_gmm = learn.map(|settings| LowRankGmm::from_gmm(&prior.site_frequencies, settings.rank));
+    let mut current_prior = Arc::clone(prior);
+    let columns = alignment_columns(alignment, num_leaves);
+    let map_start = std::time::Instant::now();
+    let from_file = init_map.is_some();
+    let map = init_map
+        .unwrap_or_else(|| map_estimate(parents, &columns, branch_lengths, prior, em.map_convergence, verbosity, Some(site_weights)));
+    if verbosity.should_print(Verbosity::Min) {
+        if from_file {
+            println!("MUTSEL HMC: start from the given MAP estimate (generalized-normal by default, or MUTSEL_INIT_MAP) instead of the joint MAP estimate of this model");
+        } else {
+            println!("MUTSEL HMC: MAP estimate done in {:.1}s", map_start.elapsed().as_secs_f64());
+        }
+    }
+    let MapEstimate { mut log_S, mut branch_lengths, coordinates: init_coordinates } = map;
+    let init_log_pi: Vec<SVector<f64, 20>> = init_coordinates.iter().map(helmert::coordinates_to_log_freq).collect();
+    let mut rate_scaling = 1.0 / mean_substitution_rate(&Mu(&log_S), &[init_log_pi], site_weights);
+    if verbosity.should_print(Verbosity::Min) {
+        println!(
+            "MUTSEL HMC SAEM: starting from the MAP estimate, tree length {:.4}, rate normalization 1/{:.5}",
+            branch_lengths.iter().sum::<f64>(),
+            1.0 / rate_scaling
+        );
+    }
+    let mut positions: Vec<Vec<f64>> =
+        init_coordinates.iter().map(|x| with_initial_log_rate(x.as_slice().to_vec(), site_rate_prior)).collect();
+
+    let mut chains: Vec<SiteChain> = Vec::new();
+    let mut states: std::collections::VecDeque<SiteState> = std::collections::VecDeque::new();
+    let mut em_log_likelihood = Vec::with_capacity(saem.iterations);
+    let mut em_tree_length = Vec::with_capacity(saem.iterations);
+    let mut averaging_start: Option<usize> = None;
+    for iteration in 0..saem.iterations {
+        let label = format!("SAEM iteration {}", iteration + 1);
+        if averaging_start.is_none() && saem.warmup_done(iteration, &em_tree_length) {
+            averaging_start = Some(iteration);
+            if verbosity.should_print(Verbosity::Min) {
+                println!(
+                    "MUTSEL HMC SAEM: warm-up ended after {} iterations, projected tree length change over {} iterations {:.2}%",
+                    iteration,
+                    saem.tol_window,
+                    100.0 * saem.projected_drift(&em_tree_length).unwrap_or(f64::NAN)
+                );
+            }
+        }
+        let estep_start = std::time::Instant::now();
+        let old_Mu = Mu(&log_S);
+        let (old_rate_scaling, old_branch_lengths) = (rate_scaling, branch_lengths.clone());
+        let shared = Arc::new(SharedModel::new(&old_Mu, rate_scaling, Arc::clone(&current_prior)).with_site_rate_prior(site_rate_prior));
+        let tree = Arc::new(Tree::new(parents, &branch_lengths));
+        let hmc = saem.hmc_settings(settings, em, iteration);
+        let site_samples =
+            sample_sites_persistent(&mut chains, &shared, &tree, alignment, num_leaves, &positions, &hmc, 0, Verbosity::Quiet, &label);
+        // the last draw of every site is its state; with the Newton step there are hmc.num_output_samples draws
+        let num_out = hmc.num_output_samples;
+        positions = site_samples.iter().map(|s| s.thinned_draws[(num_out - 1) * s.dim..num_out * s.dim].to_vec()).collect();
+        let mut draws_log_pi = thinned_log_pi(&site_samples, num_out);
+        let mut draws_site_rates = thinned_site_rates(&site_samples, num_out);
+        // the last saem.samples draws are the states of this iteration
+        let new_states: Vec<SiteState> = (num_out - saem.samples..num_out)
+            .map(|k| SiteState {
+                log_pi: draws_log_pi[k].clone(),
+                site_rates: draws_site_rates.as_ref().map(|r| r[k].clone()),
+                coordinates: thinned_coordinates(&site_samples, k, k + 1),
+            })
+            .collect();
+        drop(site_samples);
+        if !(saem.newton_draws > 0 && averaging_start.is_none()) {
+            draws_log_pi.clear();
+            draws_site_rates = None;
+        }
+        let estep_seconds = estep_start.elapsed().as_secs_f64();
+
+        let window = saem.window(iteration, averaging_start);
+        states.extend(new_states);
+        while states.len() > window * saem.samples {
+            states.pop_front();
+        }
+        let mstep_start = std::time::Instant::now();
+        let log_pi_samples: Vec<Vec<SVector<f64, 20>>> = states.iter().map(|s| s.log_pi.clone()).collect();
+        let site_rate_samples: Option<Vec<Vec<f64>>> = states.iter().map(|s| s.site_rates.clone()).collect();
+
+        if fixed_site_rate_sd().is_none() && let Some(rates) = &site_rate_samples {
+            let w = states.len() as f64;
+            if let Some(hyperprior) = &hyperprior {
+                site_rate_prior = hyperprior.fit_site_rate(
+                    rates.iter().flat_map(|r| r.iter().zip(site_weights).map(move |(r, sw)| (r.ln(), sw / w))),
+                );
+            } else if fit_site_rate_sd {
+                site_rate_prior =
+                    Some(SiteRatePrior::fit_weighted(rates.iter().flat_map(|r| r.iter().zip(site_weights).map(move |(r, sw)| (r.ln(), sw / w)))));
+            }
+        }
+        let mut prior_note = String::new();
+        if let (Some(gmm), Some(hyperprior)) = (learned_gmm.as_mut(), &hyperprior) {
+            let w = states.len();
+            // points: the window's states of every pattern, in the order of the states
+            let points: Vec<SVector<f64, NUM_COORDINATES>> = states.iter().flat_map(|s| s.coordinates.iter().copied()).collect();
+            let point_weights: Vec<f64> = states.iter().flat_map(|_| site_weights.iter().map(move |&sw| sw / w as f64)).collect();
+            let report = gmm.fit(&points, &point_weights, hyperprior, saem.prior_iterations);
+            current_prior = Arc::new(Prior {
+                site_frequencies: gmm.to_gmm().expect("L-BFGS keeps the covariances positive definite"),
+                site_rate: site_rate_prior,
+                ..(**prior).clone()
+            });
+            prior_note = format!(
+                ", prior mean log density per site {:.4} ({} evaluations)",
+                report.after.log_density / num_columns,
+                report.num_evaluations
+            );
+        }
+        let log_likelihood = m_step(
+            parents,
+            &columns,
+            &mut log_S,
+            &mut branch_lengths,
+            &log_pi_samples,
+            site_rate_samples.as_deref(),
+            rate_scaling,
+            prior,
+            saem.mstep_iterations,
+            Verbosity::Quiet,
+            site_weights,
+            None,
+        );
+        let new_Mu = Mu(&log_S);
+        let new_rate_scaling = 1.0 / mean_substitution_rate(&new_Mu, &log_pi_samples, site_weights);
+        for b in branch_lengths.iter_mut() {
+            *b *= rate_scaling / new_rate_scaling;
+        }
+        rate_scaling = new_rate_scaling;
+        if !draws_log_pi.is_empty() {
+            let newton_start = std::time::Instant::now();
+            let step = tree_scale_step(
+                parents,
+                &columns,
+                &old_Mu,
+                old_rate_scaling,
+                &old_branch_lengths,
+                &new_Mu,
+                rate_scaling,
+                &branch_lengths,
+                &draws_log_pi,
+                draws_site_rates.as_deref(),
+                site_weights,
+            );
+            for b in branch_lengths.iter_mut() {
+                *b *= step.factor;
+            }
+            if verbosity.should_print(Verbosity::Min) {
+                println!(
+                    "MUTSEL HMC {}: Newton step on the tree length scale: factor {:.4}, estimated marginal log likelihood gain M-step {:.3}, with the step {:.3}, median ESS of the importance weights / draws {:.3} ({} draws, {:.1}s)",
+                    label,
+                    step.factor,
+                    step.gain_mstep,
+                    step.gain_scaled,
+                    step.median_ess,
+                    draws_log_pi.len(),
+                    newton_start.elapsed().as_secs_f64()
+                );
+            }
+        }
+
+        let tree_length: f64 = branch_lengths.iter().sum();
+        em_log_likelihood.push(log_likelihood);
+        em_tree_length.push(tree_length);
+        if verbosity.should_print(Verbosity::Min) {
+            println!(
+                "MUTSEL HMC {}: window {}, expected log likelihood {:.3}, tree length {:.4}, rate normalization 1/{:.5}, site rate sd {:.4}{}, E-step {:.1}s, M-step {:.1}s, total {:.1}s",
+                label,
+                states.len(),
+                log_likelihood,
+                tree_length,
+                1.0 / rate_scaling,
+                site_rate_prior.map_or(0.0, |p| p.sd),
+                prior_note,
+                estep_seconds,
+                mstep_start.elapsed().as_secs_f64(),
+                start.elapsed().as_secs_f64()
+            );
+        }
+        let n = em_tree_length.len();
+        if averaging_start.is_some() && states.len() == saem.max_window * saem.samples && n > saem.tol_window {
+            let change = (em_tree_length[n - 1] - em_tree_length[n - 1 - saem.tol_window]).abs() / em_tree_length[n - 1];
+            if change < saem.tree_length_tolerance {
+                println!(
+                    "MUTSEL HMC: SAEM converged after {} iterations ({:.1}s), tree length changed by {:.2}% over the last {} iterations",
+                    iteration + 1,
+                    start.elapsed().as_secs_f64(),
+                    100.0 * change,
+                    saem.tol_window
+                );
+                break;
+            }
+        }
+        if iteration + 1 == saem.iterations {
+            println!("MUTSEL HMC: WARNING: SAEM stopped after the maximum of {} iterations without converging", saem.iterations);
+        }
+    }
+    FittedModel {
+        log_S,
+        rate_scaling,
+        branch_lengths,
+        positions,
+        chains,
+        init_coordinates,
+        em_log_likelihood,
+        em_tree_length,
+        site_rate_prior,
+        prior: current_prior,
+        learned_gmm,
+    }
+}
+
 /// Prints the result of the M-step of the learned prior: its objective per site and how far it is from the prior file
 fn print_prior_mstep(label: &str, report: &crate::hyperprior::FitReport, gmm: &LowRankGmm, hyperprior: &Prior, num_sites: usize) {
     let weights = gmm.weights();
@@ -1677,10 +2333,21 @@ fn print_prior_mstep(label: &str, report: &crate::hyperprior::FitReport, gmm: &L
 /// for MUTSEL_FIXED_SHARED. The tree must be the same (same parents). The chains start at the run's initial
 /// coordinates, and the site rate prior is the one of the current prior (MUTSEL_PRIOR).
 /// The model of an earlier run of the same alignment and tree; first_site: the first column of every pattern
-fn fixed_shared(path: &Path, parents: &[i32], num_sites: usize, first_site: &[usize], prior: &Prior) -> Result<FittedModel> {
+/// With input_branch_lengths (MUTSEL_FIXED_SHARED_TREE) the branch lengths are those of the input tree instead of the
+/// run's, and the tree may differ (e.g. with taxa removed for the clade cross-validation).
+fn fixed_shared(
+    path: &Path,
+    parents: &[i32],
+    num_sites: usize,
+    first_site: &[usize],
+    prior: &Prior,
+    input_branch_lengths: Option<&[f64]>,
+) -> Result<FittedModel> {
     let npz = Npz::read(path)?;
     let run_parents = &npz.get("parents")?.data;
-    if run_parents.len() != parents.len() || run_parents.iter().zip(parents).any(|(&a, &b)| a != b as f64) {
+    if input_branch_lengths.is_none()
+        && (run_parents.len() != parents.len() || run_parents.iter().zip(parents).any(|(&a, &b)| a != b as f64))
+    {
         return Err(format!("The tree of {} is not the tree of this run", path.display()).into());
     }
     let init_coordinates = npz.get("init_coordinates")?.rows::<NUM_COORDINATES>()?;
@@ -1691,7 +2358,10 @@ fn fixed_shared(path: &Path, parents: &[i32], num_sites: usize, first_site: &[us
     let fitted = FittedModel {
         log_S: npz.get("log_exchangeabilities")?.data.clone(),
         rate_scaling: npz.get("rate_scaling")?.to_scalar()?,
-        branch_lengths: npz.get("branch_lengths")?.data.clone(),
+        branch_lengths: match input_branch_lengths {
+            Some(b) => b.to_vec(),
+            None => npz.get("branch_lengths")?.data.clone(),
+        },
         positions: init_coordinates.iter().map(|x| with_initial_log_rate(x.as_slice().to_vec(), prior.site_rate)).collect(),
         chains: Vec::new(),
         init_coordinates,
@@ -1708,6 +2378,135 @@ fn fixed_shared(path: &Path, parents: &[i32], num_sites: usize, first_site: &[us
         path.display()
     );
     Ok(fitted)
+}
+
+/// The joint MAP estimate of another model (MUTSEL_INIT_MAP, e.g. the map.npz of the generalized-normal model
+/// MUTSEL{pi_reg/mu_reg/inf}) as the start of SAEM instead of map_estimate: Mu, the branch lengths and the site
+/// frequencies (as Helmert coordinates). Both models normalize the rate matrices to a mean substitution rate of 1, so
+/// the branch lengths carry over. The tree must be the same (same parents); first_site: the first column of every pattern
+fn read_init_map(path: &Path, parents: &[i32], num_sites: usize, first_site: &[usize]) -> Result<MapEstimate> {
+    let npz = Npz::read(path)?;
+    let run_parents = &npz.get("parents")?.data;
+    if run_parents.len() != parents.len() || run_parents.iter().zip(parents).any(|(&a, &b)| a != b as f64) {
+        return Err(format!("The tree of {} is not the tree of this run", path.display()).into());
+    }
+    let pi = npz.get("pi")?.rows::<20>()?;
+    if pi.len() != num_sites {
+        return Err(format!("{} has {} sites, this alignment {}", path.display(), pi.len(), num_sites).into());
+    }
+    let coordinates = first_site
+        .iter()
+        .map(|&site| helmert::log_freq_to_coordinates(&pi[site].map(|p| p.max(1e-300).ln())))
+        .collect();
+    Ok(MapEstimate {
+        log_S: npz.get("log_exchangeabilities")?.data.clone(),
+        branch_lengths: npz.get("branch_lengths")?.data.clone(),
+        coordinates,
+    })
+}
+
+/// The generalized-normal MAP estimate (gen_normal.rs) as the start of SAEM: no site rates, the site-frequency prior
+/// with strength pi_reg (MUTSEL_INIT_PI_REG, default 1) and the exchangeability prior of the prior file (its
+/// exchangeabilities and strength). Its site frequencies become Helmert coordinates; both models normalize the rate
+/// matrices to a mean substitution rate of 1, so the branch lengths carry over. alignment: the patterns, counts their
+/// numbers of columns
+fn gen_normal_init(
+    parents: &[i32],
+    branch_lengths: &[f64],
+    alignment: &[u8],
+    num_leaves: usize,
+    prior: &Prior,
+    counts: &[f64],
+    verbosity: Verbosity,
+) -> MapEstimate {
+    let parameters = crate::gen_normal::Parameters {
+        pi_reg: env_or("MUTSEL_INIT_PI_REG", 1.0),
+        mu_reg: prior.exchangeability_reg,
+        rate_reg: f64::INFINITY,
+        bl_reg: 0.0,
+    };
+    assert!(parameters.pi_reg > 0.0 && parameters.pi_reg.is_finite(), "MUTSEL_INIT_PI_REG must be positive");
+    let start = std::time::Instant::now();
+    println!(
+        "MUTSEL HMC SAEM: start from the generalized-normal MAP estimate (pi_reg {}, mu_reg {} around the exchangeabilities of the prior, no site rates)",
+        parameters.pi_reg, parameters.mu_reg
+    );
+    let columns = alignment_columns(alignment, num_leaves);
+    let estimate = crate::gen_normal::estimate(
+        parents,
+        &columns,
+        branch_lengths,
+        &crate::prior::ExchangeabilityPrior::from_prior(prior),
+        parameters,
+        Convergence::MAP,
+        verbosity,
+        counts,
+    );
+    if verbosity.should_print(Verbosity::Min) {
+        println!(
+            "MUTSEL HMC SAEM: generalized-normal MAP estimate done in {:.1}s, tree length {:.4}",
+            start.elapsed().as_secs_f64(),
+            estimate.branch_lengths.iter().sum::<f64>()
+        );
+    }
+    MapEstimate {
+        coordinates: estimate
+            .coordinates
+            .iter()
+            .map(|c| helmert::log_freq_to_coordinates(&crate::pca::coordinates_to_log_freq(c)))
+            .collect(),
+        log_S: estimate.log_S,
+        branch_lengths: estimate.branch_lengths,
+    }
+}
+
+/// MUTSEL_EVAL_DRAWS (clade cross-validation): the log likelihood of every column of this alignment under every stored
+/// posterior draw of an earlier run (pi_samples, log_site_rates of its hmc.npz, same columns) with that run's Mu and
+/// rate normalization and the branch lengths of the input tree, written to <out_prefix>.draw_ll.npz as
+/// draw_log_likelihood [sites, draws]
+fn eval_draws(
+    path: &Path,
+    parents: &[i32],
+    branch_lengths: &[f64],
+    alignment: &[u8],
+    num_sites: usize,
+    num_leaves: usize,
+    out_prefix: &str,
+) -> Result<()> {
+    let npz = Npz::read(path)?;
+    let Mu = Mu(&npz.get("log_exchangeabilities")?.data);
+    let rate_scaling = npz.get("rate_scaling")?.to_scalar()?;
+    let pi = npz.get("pi_samples")?;
+    let [sites, draws, 20] = pi.shape[..] else {
+        return Err(format!("pi_samples of {} has shape {:?}", path.display(), pi.shape).into());
+    };
+    if sites != num_sites {
+        return Err(format!("{} has {} sites, this alignment {}", path.display(), sites, num_sites).into());
+    }
+    let log_rates = npz.get_opt("log_site_rates").map(|a| a.data.clone());
+    let columns = alignment_columns(alignment, num_leaves);
+    println!(
+        "MUTSEL HMC: evaluating the {} draws per site of {} ({}) on the input tree (tree length {:.4})",
+        draws,
+        path.display(),
+        if log_rates.is_some() { "with site rates" } else { "without site rates" },
+        branch_lengths.iter().sum::<f64>()
+    );
+    let mut out = vec![0.0; num_sites * draws];
+    for k in 0..draws {
+        let log_pi: Vec<SVector<f64, 20>> = (0..num_sites)
+            .map(|s| SVector::<f64, 20>::from_fn(|a, _| pi.data[(s * draws + k) * 20 + a].max(1e-300).ln()))
+            .collect();
+        let rates: Option<Vec<f64>> = log_rates.as_ref().map(|l| (0..num_sites).map(|s| l[s * draws + k].exp()).collect());
+        let ll = batch::site_log_likelihoods(parents, &columns, &Mu, &log_pi, branch_lengths, rate_scaling, rates.as_deref());
+        for s in 0..num_sites {
+            out[s * draws + k] = ll[s];
+        }
+    }
+    let out_path = format!("{}.draw_ll.npz", out_prefix);
+    write_npz(Path::new(&out_path), &[("draw_log_likelihood", &Array::new(&[num_sites, draws], out))])?;
+    println!("MUTSEL HMC: draw log likelihoods written to {}", out_path);
+    Ok(())
 }
 
 /// Samples the Helmert coordinates of every site from its posterior and returns (S, sqrt_pi) of every site, S with
@@ -1742,7 +2541,12 @@ pub fn sample_internal(
     // the number of threads).
     let settings = HmcSettings { seed: env_or("MUTSEL_HMC_SEED", seed), ..HmcSettings::from_env() };
     let em = EmSettings::from_env();
-    let prior = Arc::new(Prior { site_frequency_weight: model.site_frequency_weight, ..Prior::from_env() });
+    let mut prior = Prior { site_frequency_weight: model.site_frequency_weight, ..Prior::from_env() };
+    if let Some(sd) = fixed_site_rate_sd() {
+        prior.site_rate = Some(SiteRatePrior { sd });
+        println!("MUTSEL HMC: sd of the log site rates fixed at {} (MUTSEL_SITE_RATE_SD_FIXED), not fitted", sd);
+    }
+    let prior = Arc::new(prior);
     let fit_site_rate_sd = env_or("MUTSEL_SITE_RATE_FIT", 0u8) != 0;
     let learn = LearnSettings::new(model.prior_strength, model.prior_rank);
     assert!(
@@ -1804,6 +2608,13 @@ pub fn sample_internal(
     }
     assert!(settings.num_output_samples >= 1 && (em.iterations == 0 || em.num_samples >= 1));
 
+    if let Ok(path) = std::env::var("MUTSEL_EVAL_DRAWS") {
+        eval_draws(Path::new(path.trim()), parents, branch_lengths, alignment, num_sites, num_leaves, out_prefix)?;
+        println!("MUTSEL HMC: MUTSEL_EVAL_DRAWS done, exiting");
+        std::io::Write::flush(&mut std::io::stdout()).ok();
+        std::process::exit(0);
+    }
+
     // Identical columns have the same posterior: every distinct pattern is sampled once (one chain) and counts
     // as often as it occurs in the EM and the prior fit; the outputs are per column again
     assert_eq!(alignment.len(), num_sites * num_leaves);
@@ -1817,8 +2628,36 @@ pub fn sample_internal(
     let counts = &patterns.counts[..];
 
     let fitted = match std::env::var("MUTSEL_FIXED_SHARED") {
-        Ok(path) => fixed_shared(Path::new(path.trim()), parents, num_sites, &patterns.first_site, &prior)?,
-        Err(_) => fit_with_em(parents, branch_lengths, alignment, num_leaves, verbosity, &settings, &em, &prior, fit_site_rate_sd, learn, counts),
+        Ok(path) => fixed_shared(Path::new(path.trim()), parents, num_sites, &patterns.first_site, &prior, None)?,
+        Err(_) if std::env::var("MUTSEL_FIXED_SHARED_TREE").is_ok() => {
+            let path = std::env::var("MUTSEL_FIXED_SHARED_TREE").unwrap();
+            println!(
+                "MUTSEL HMC: Mu and rate normalization from {} with the branch lengths of the input tree (tree length {:.4}), no EM",
+                path.trim(),
+                branch_lengths.iter().sum::<f64>()
+            );
+            fixed_shared(Path::new(path.trim()), parents, num_sites, &patterns.first_site, &prior, Some(branch_lengths))?
+        }
+        Err(_) => match SaemSettings::from_env() {
+            Some(saem) => {
+                println!(
+                    "MUTSEL HMC: stochastic approximation EM (MUTSEL_SAEM=0 for Monte Carlo EM): at most {} iterations of {} NUTS draws per site (the last {} are the states), M-step over the states of the last {} iterations during the warm-up ({} to {} iterations, until the trend of the last {} tree lengths projects a change below the tolerance), then of the last {} iterations, at most {} L-BFGS iterations per M-step and {} per prior M-step, until the tree length changes by less than {:.1}% over {} iterations",
+                    saem.iterations, saem.draws, saem.samples, saem.warmup_window, saem.warmup, saem.max_warmup, saem.trend_window, saem.max_window, saem.mstep_iterations, saem.prior_iterations,
+                    100.0 * saem.tree_length_tolerance, saem.tol_window
+                );
+                {
+                    // The start: by default the generalized-normal MAP estimate (MUTSEL{1/mu_reg/inf}), MUTSEL_INIT_MAP an
+                    // earlier map.npz, MUTSEL_SAEM_INIT=map the joint MAP estimate of this model (map_estimate)
+                    let init_map = match std::env::var("MUTSEL_INIT_MAP") {
+                        Ok(path) => Some(read_init_map(Path::new(path.trim()), parents, num_sites, &patterns.first_site)?),
+                        Err(_) if std::env::var("MUTSEL_SAEM_INIT").is_ok_and(|v| v.trim() == "map") => None,
+                        Err(_) => Some(gen_normal_init(parents, branch_lengths, alignment, num_leaves, &prior, counts, verbosity)),
+                    };
+                    fit_with_saem(parents, branch_lengths, alignment, num_leaves, verbosity, &settings, &em, &saem, &prior, fit_site_rate_sd, learn, counts, init_map)
+                }
+            }
+            None => fit_with_em(parents, branch_lengths, alignment, num_leaves, verbosity, &settings, &em, &prior, fit_site_rate_sd, learn, counts),
+        },
     };
     let FittedModel {
         log_S,
@@ -2621,6 +3460,98 @@ mod tests {
         assert_eq!(em.mstep_schedule(0), (8, 50));
         let em = EmSettings { num_samples: 1, mstep_ramp: 3, ..em };
         assert_eq!(em.mstep_schedule(0).0, 1);
+    }
+
+    /// With an all-gap column the posterior is the Gaussian prior: the Laplace E-step finds its mean, the draws come in
+    /// antithetic pairs around it, and the importance weights are 1. A column with data gets finite weights of mean 1.
+    #[test]
+    fn laplace_e_step_is_exact_for_a_gaussian_posterior() {
+        let mean = SVector::<f64, NUM_COORDINATES>::from_fn(|i, _| 0.2 * ((i as f64) * 1.3).sin());
+        let shared = Arc::new(gaussian_shared(mean, 0.4));
+        let tree = Arc::new(test_tree());
+        let alignment: Vec<u8> = [20u8, 20, 20, 20, 20].iter().chain(ALIGNMENT.iter()).copied().collect();
+        let init = vec![vec![0.0; NUM_COORDINATES]; 2];
+        let num_samples = 8;
+        let result = laplace_e_step(&shared, &tree, &alignment, 5, &init, num_samples, 7, true, &[1.0, 1.0], Verbosity::Quiet, "test");
+        for i in 0..NUM_COORDINATES {
+            assert!((result.modes[0][i] - mean[i]).abs() < 1e-5, "mode {} vs mean {}", result.modes[0][i], mean[i]);
+            let draw_mean = (0..num_samples).map(|k| result.samples[0].thinned_draws[k * NUM_COORDINATES + i]).sum::<f64>() / num_samples as f64;
+            assert!((draw_mean - mean[i]).abs() < 1e-5);
+        }
+        let weights = result.weights.unwrap();
+        for k in 0..num_samples {
+            assert!((weights[k][0] - 1.0).abs() < 1e-3, "weight {}", weights[k][0]);
+            assert!(weights[k][1].is_finite() && weights[k][1] >= 0.0);
+        }
+        let mean_weight = (0..num_samples).map(|k| weights[k][1]).sum::<f64>() / num_samples as f64;
+        assert!((mean_weight - 1.0).abs() < 1e-12);
+        // The draws are the same for the same seed
+        let again = laplace_e_step(&shared, &tree, &alignment, 5, &init, num_samples, 7, false, &[1.0, 1.0], Verbosity::Quiet, "test");
+        assert_eq!(again.samples[1].thinned_draws, result.samples[1].thinned_draws);
+        assert!(again.weights.is_none());
+    }
+
+    #[test]
+    fn tree_scale_step_moves_towards_the_best_scale_and_never_makes_the_estimate_worse() {
+        use crate::batch::tests::{NUM_LEAVES, PARENTS, alignment, branch_lengths, log_pi, test_Mu};
+        let alignment = alignment();
+        let columns: Vec<&[u8]> = alignment.chunks_exact(NUM_LEAVES).collect();
+        let Mu = test_Mu();
+        let weights = vec![1.0; columns.len()];
+        // one draw: the estimate is the log likelihood of that draw, relative to the old parameters
+        let draws = vec![log_pi()];
+        let ll = |factor: f64| {
+            let b: Vec<f64> = branch_lengths().iter().map(|x| x * factor).collect();
+            batch::site_log_likelihoods(&PARENTS, &columns, &Mu, &draws[0], &b, 1.0, None).iter().sum::<f64>()
+        };
+        // nothing changed: no gain at u = 0
+        let same = tree_scale_step(&PARENTS, &columns, &Mu, 1.0, &branch_lengths(), &Mu, 1.0, &branch_lengths(), &draws, None, &weights);
+        assert!(same.gain_mstep.abs() < 1e-9);
+        assert!(same.gain_scaled >= same.gain_mstep);
+        assert!((same.median_ess - 1.0).abs() < 1e-12);
+        // the step goes in the direction in which the log likelihood rises and improves it
+        let best = (1..400).map(|i| 0.2 + 0.01 * i as f64).max_by(|a, b| ll(*a).total_cmp(&ll(*b))).unwrap();
+        for start in [0.5, 2.0] {
+            let b: Vec<f64> = branch_lengths().iter().map(|x| x * start).collect();
+            let step = tree_scale_step(&PARENTS, &columns, &Mu, 1.0, &branch_lengths(), &Mu, 1.0, &b, &draws, None, &weights);
+            assert!(step.factor != 1.0, "start {start}: no step");
+            assert_eq!(step.factor > 1.0, best > start, "start {start}, best {best}, factor {}", step.factor);
+            assert!((step.gain_scaled - (ll(start * step.factor) - ll(1.0))).abs() < 1e-6);
+            assert!(step.gain_scaled > step.gain_mstep);
+        }
+    }
+
+    #[test]
+    fn saem_window_is_short_in_the_warmup_then_grows_to_the_maximum() {
+        let saem = SaemSettings {
+            iterations: 100,
+            draws: 10,
+            warmup: 3,
+            max_warmup: 100,
+            trend_window: 5,
+            warmup_window: 2,
+            max_window: 5,
+            mstep_iterations: 5,
+            prior_iterations: 20,
+            tree_length_tolerance: 0.005,
+            tol_window: 10,
+            newton_draws: 0,
+            samples: 1,
+        };
+        let windows: Vec<usize> = (0..9).map(|i| saem.window(i, if i >= 3 { Some(3) } else { None })).collect();
+        assert_eq!(windows, vec![1, 2, 2, 3, 4, 5, 5, 5, 5]);
+        // the warm-up lasts while the tree length drifts and ends once it is flat (or after max_warmup)
+        let rising: Vec<f64> = (0..10).map(|i| 10.0 + i as f64).collect();
+        assert!(!saem.warmup_done(10, &rising));
+        let flat: Vec<f64> = (0..10).map(|i| 10.0 + if i % 2 == 0 { 0.01 } else { -0.01 }).collect();
+        assert!(saem.warmup_done(10, &flat));
+        assert!(!saem.warmup_done(2, &flat), "at least `warmup` iterations");
+        assert!(saem.warmup_done(100, &rising), "at the latest after max_warmup");
+        let settings = HmcSettings::from_env();
+        let em = EmSettings::from_env();
+        let hmc = saem.hmc_settings(&settings, &em, 4);
+        assert_eq!((hmc.num_draws, hmc.max_draws, hmc.num_output_samples, hmc.target_ess), (10, 10, 1, 0));
+        assert_eq!(hmc.seed, settings.seed + 5);
     }
 
     /// Full gradient including phylo_grad against a fourth order central difference

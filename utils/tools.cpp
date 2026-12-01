@@ -6034,16 +6034,27 @@ void usage_iqtree(char* argv[], bool full_command) {
     << "  --tree-freq FILE     Input tree to infer site frequency model" << endl
     << "  --site-freq FILE     Input site frequency model file" << endl
     << "  --freq-max           Posterior maximum instead of mean approximation" << endl
-    << "  -m MUTSEL{TAU/RANK/LAMBDA} --tree-freq FILE" << endl
+    << "  -m MUTSEL{PI_REG/MU_REG/RATE_REG/BL_REG} --tree-freq FILE" << endl
     << "                       Mutation-selection site model, estimated on the guide tree FILE" << endl
-    << "                       with a prior learned per alignment: TAU is the strength of the" << endl
-    << "                       built-in prior as its hyperprior in pseudo-sites (default: 1000;" << endl
-    << "                       inf keeps the built-in prior fixed; 0 learns the prior from the" << endl
-    << "                       alignment alone, without regularization, so the fit can degenerate," << endl
-    << "                       e.g. on short alignments), RANK that of its covariances, 0 to 19" << endl
-    << "                       (default: 3), LAMBDA > 0 the power of the site-frequency prior in" << endl
-    << "                       the posterior of every site (default: 1; below 1 weaker, above 1" << endl
-    << "                       stronger). Trailing ones can be left out, e.g. MUTSEL{TAU}" << endl
+    << "                       (joint MAP estimate) with the strengths of the priors: PI_REG of the" << endl
+    << "                       generalized normal prior of the site frequencies (default: 0.32)," << endl
+    << "                       MU_REG of that of the exchangeabilities (default: 9.67), RATE_REG of" << endl
+    << "                       the log-normal prior of the site rates, 1/(2 sd^2) (default: 2; inf" << endl
+    << "                       for no site rates), BL_REG the rate of the exponential prior of the" << endl
+    << "                       branch lengths (default: 0, none). Trailing ones can be left out," << endl
+    << "                       e.g. MUTSEL{PI_REG}" << endl
+    << "  -m MUTSEL_BAYES{TAU/RANK/LAMBDA} --tree-freq FILE" << endl
+    << "                       Bayesian mutation-selection site model on the guide tree FILE:" << endl
+    << "                       posterior sampling of the site frequencies and site rates, with the" << endl
+    << "                       exchangeabilities, branch lengths and the prior fitted by stochastic" << endl
+    << "                       approximation EM, started from the MUTSEL MAP estimate. The prior is" << endl
+    << "                       learned per alignment: TAU is the strength of the built-in prior as" << endl
+    << "                       its hyperprior in pseudo-sites (default: 1000; inf keeps the built-in" << endl
+    << "                       prior fixed; 0 learns the prior from the alignment alone, without" << endl
+    << "                       regularization, so the fit can degenerate, e.g. on short alignments)," << endl
+    << "                       RANK that of its covariances, 0 to 19 (default: 3), LAMBDA > 0 the" << endl
+    << "                       power of the site-frequency prior in the posterior of every site" << endl
+    << "                       (default: 1). Trailing ones can be left out, e.g. MUTSEL_BAYES{TAU}" << endl
     << "  --site-model-file FILE  MUTSEL: site model from an earlier run (.sitemodel)" << endl
 
     << endl << "TREE TOPOLOGY TEST:" << endl
