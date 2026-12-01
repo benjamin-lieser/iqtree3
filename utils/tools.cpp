@@ -6054,7 +6054,9 @@ void usage_iqtree(char* argv[], bool full_command) {
     << "                       regularization, so the fit can degenerate, e.g. on short alignments)," << endl
     << "                       RANK that of its covariances, 0 to 19 (default: 3), LAMBDA > 0 the" << endl
     << "                       power of the site-frequency prior in the posterior of every site" << endl
-    << "                       (default: 1). Trailing ones can be left out, e.g. MUTSEL_BAYES{TAU}" << endl
+    << "                       (default: 1). Trailing ones can be left out, e.g. MUTSEL_BAYES{TAU}." << endl
+    << "                       The tree search uses a weighted mixture of 8 posterior draws per site" << endl
+    << "                       (env MUTSEL_TREE_DRAWS=1 for the posterior mean site model)" << endl
     << "  --site-model-file FILE  MUTSEL: site model from an earlier run (.sitemodel)" << endl
 
     << endl << "TREE TOPOLOGY TEST:" << endl

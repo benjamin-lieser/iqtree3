@@ -1,6 +1,7 @@
 // C++ wrapper for the mutsel rust library
 
 #include "mutsel_wrapper.h"
+#include <algorithm>
 
 #if !defined(USE_MUTSEL)
 void rust_mutsel(int32_t *parents,
@@ -514,8 +515,11 @@ void computeMutselSiteFrequencyModel(Params &params, Alignment *alignment)
     auto [sequences, L, N] = prepare_mutsel_alignment(alignment);
 
     // MUTSEL_TREE_DRAWS > 1 uses that many posterior draws per site as a mixture instead of the posterior mean site
-    // model, with the weights from the Rust library (MUTSEL_TREE_DRAWS_MODE: importance weights or equal)
-    int num_draws = 1;
+    // model, with the weights from the Rust library (MUTSEL_TREE_DRAWS_MODE: importance weights or equal). Default:
+    // 8 draws for MUTSEL_BAYES, 1 (the MAP site model) for MUTSEL
+    std::string model_upper = params.model_name;
+    std::transform(model_upper.begin(), model_upper.end(), model_upper.begin(), ::toupper);
+    int num_draws = model_upper.rfind("MUTSEL_BAYES", 0) == 0 ? 8 : 1;
     if (const char *env = std::getenv("MUTSEL_TREE_DRAWS"))
     {
         num_draws = std::atoi(env);
