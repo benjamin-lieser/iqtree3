@@ -77,13 +77,52 @@ pub fn rate_matrix_backward(
     (grad_Mu, grad_log_pi)
 }
 
-/// From S, sqrt_pi to the exchangeabilities R_ij = S_ij / (sqrt_pi_i sqrt_pi_j) and pi of IQ-TREE
+/// Smallest equilibrium frequency of a site model given to IQ-TREE
+pub const MIN_IQTREE_PI: f64 = 1e-10;
+
+/// From S, sqrt_pi to the exchangeabilities R and pi of IQ-TREE (Q_ij = R_ij pi_j), with pi floored at MIN_IQTREE_PI:
+/// the floored frequencies are set to MIN_IQTREE_PI and the others scaled to sum 1, and R'_ij = F_ij / (pi'_i pi'_j)
+/// keeps the flux F_ij = pi_i Q_ij = S_ij sqrt_pi_i sqrt_pi_j of every pair (so the total substitution rate and all
+/// rates out of unfloored states are unchanged; only the rates out of the floored states shrink). Without flooring
+/// this is R_ij = S_ij / (sqrt_pi_i sqrt_pi_j). Returns whether pi was floored.
+pub fn phylograd2iqtree_parametrization_floored(
+    S: &SMatrix<f64, 20, 20>,
+    sqrt_pi: &SVector<f64, 20>,
+) -> (SMatrix<f64, 20, 20>, SVector<f64, 20>, bool) {
+    let pi_raw = sqrt_pi.component_mul(sqrt_pi);
+    if pi_raw.iter().all(|&p| p >= MIN_IQTREE_PI) {
+        let R = SMatrix::<f64, 20, 20>::from_fn(|i, j| S[(i, j)] / (sqrt_pi[i] * sqrt_pi[j]));
+        return (R, pi_raw, false);
+    }
+    // floor, then rescale the free entries; rescaling can push a free entry below the floor, so repeat (at most 20 times)
+    let mut floored = [false; 20];
+    let mut pi = pi_raw;
+    loop {
+        for a in 0..20 {
+            if pi[a] < MIN_IQTREE_PI {
+                floored[a] = true;
+            }
+        }
+        let num_floored = floored.iter().filter(|&&f| f).count();
+        let free_sum: f64 = (0..20).filter(|&a| !floored[a]).map(|a| pi_raw[a]).sum();
+        let scale = (1.0 - num_floored as f64 * MIN_IQTREE_PI) / free_sum;
+        pi = SVector::from_fn(|a, _| if floored[a] { MIN_IQTREE_PI } else { pi_raw[a] * scale });
+        if (0..20).all(|a| floored[a] || pi[a] >= MIN_IQTREE_PI) {
+            break;
+        }
+    }
+    let R = SMatrix::<f64, 20, 20>::from_fn(|i, j| S[(i, j)] * sqrt_pi[i] * sqrt_pi[j] / (pi[i] * pi[j]));
+    (R, pi, true)
+}
+
+/// From S, sqrt_pi to the exchangeabilities R and pi of IQ-TREE, pi floored at MIN_IQTREE_PI (see
+/// phylograd2iqtree_parametrization_floored)
 pub fn phylograd2iqtree_parametrization(
     S: &SMatrix<f64, 20, 20>,
     sqrt_pi: &SVector<f64, 20>,
 ) -> (SMatrix<f64, 20, 20>, SVector<f64, 20>) {
-    let R = SMatrix::<f64, 20, 20>::from_fn(|i, j| S[(i, j)] / (sqrt_pi[i] * sqrt_pi[j]));
-    (R, sqrt_pi.component_mul(sqrt_pi))
+    let (R, pi, _) = phylograd2iqtree_parametrization_floored(S, sqrt_pi);
+    (R, pi)
 }
 
 /// Total substitution rate sum_{i != j} pi_i Q_ij = sum_{i != j} S_ij sqrt_pi_i sqrt_pi_j of a symmetric S
@@ -125,6 +164,42 @@ mod tests {
         // Q_ij = R_ij pi_j has the total rate of S
         let rate: f64 = (0..20).flat_map(|i| (0..20).map(move |j| (i, j))).filter(|(i, j)| i != j).map(|(i, j)| pi[i] * R[(i, j)] * pi[j]).sum();
         assert!((rate - substitution_rate(&S, &sqrt_pi)).abs() < 1e-12 * rate);
+    }
+
+    #[test]
+    fn iqtree_parametrization_floors_pi_and_keeps_the_flux() {
+        let Mu = test_Mu();
+        // three frequencies far below the floor (one underflows to 0 in pi), one just above
+        let mut log_pi = test_log_pi();
+        log_pi[3] = -60.0;
+        log_pi[7] = -30.0;
+        log_pi[11] = -800.0;
+        log_pi[15] = (2e-10f64).ln();
+        let (S, sqrt_pi) = rate_matrix(&Mu, &log_pi);
+        let (R, pi, floored) = phylograd2iqtree_parametrization_floored(&S, &sqrt_pi);
+        assert!(floored);
+        assert!(pi.iter().all(|&p| p >= MIN_IQTREE_PI), "{:?}", pi);
+        assert!((pi.sum() - 1.0).abs() < 1e-14);
+        for a in [3, 7, 11] {
+            assert_eq!(pi[a], MIN_IQTREE_PI);
+        }
+        assert!(R.iter().all(|r| r.is_finite() && *r >= 0.0));
+        assert!((R - R.transpose()).abs().max() <= 1e-12 * R.abs().max());
+        // the flux pi_i Q_ij of every pair is that of the sampled model
+        for i in 0..20 {
+            for j in 0..20 {
+                if i != j {
+                    let flux = S[(i, j)] * sqrt_pi[i] * sqrt_pi[j];
+                    let flux_new = pi[i] * R[(i, j)] * pi[j];
+                    assert!((flux_new - flux).abs() <= 1e-12 * flux.max(1e-300), "{} {}: {} vs {}", i, j, flux_new, flux);
+                }
+            }
+        }
+        // models above the floor are unchanged
+        let (S, sqrt_pi) = rate_matrix(&Mu, &test_log_pi());
+        let (_, pi, floored) = phylograd2iqtree_parametrization_floored(&S, &sqrt_pi);
+        assert!(!floored);
+        assert_eq!(pi, sqrt_pi.component_mul(&sqrt_pi));
     }
 
     #[test]

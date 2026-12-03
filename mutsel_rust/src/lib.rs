@@ -142,8 +142,11 @@ pub unsafe extern "C" fn rust_mutsel(
     for (out, weight) in out_draw_weights.iter_mut().zip(&weights) {
         out.write(*weight);
     }
+    // every frequency given to IQ-TREE is at least model::MIN_IQTREE_PI (flooring keeps the flux of every pair)
+    let mut num_floored = 0;
     for (site_index, (S, sqrt_pi)) in S.iter().zip(&sqrt_pi).enumerate() {
-        let (R, pi) = model::phylograd2iqtree_parametrization(S, sqrt_pi);
+        let (R, pi, floored) = model::phylograd2iqtree_parametrization_floored(S, sqrt_pi);
+        num_floored += floored as usize;
         for aa_index in 0..20 {
             out_site_freq[site_index * 20 + aa_index].write(pi[aa_index]);
         }
@@ -156,6 +159,12 @@ pub unsafe extern "C" fn rust_mutsel(
             }
         }
     }
+    println!(
+        "MUTSEL: {} of {} site models given to IQ-TREE had frequencies below {:e}, floored to it",
+        num_floored,
+        num_models,
+        model::MIN_IQTREE_PI
+    );
     std::io::stdout().flush().unwrap();
     io::restore_stdout_stderr(saved_stdout, saved_stderr, tee_handle);
 }
