@@ -3,7 +3,7 @@
 pub mod batch;
 pub mod data;
 mod gen_normal;
-mod helmert;
+pub mod helmert;
 pub mod hmc;
 mod hyperprior;
 mod io;
@@ -12,7 +12,7 @@ pub mod model;
 pub mod npz;
 pub mod optimization;
 mod pca;
-mod prior;
+pub mod prior;
 
 use std::{io::Write, mem::MaybeUninit};
 
