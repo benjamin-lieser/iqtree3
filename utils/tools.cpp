@@ -6037,9 +6037,9 @@ void usage_iqtree(char* argv[], bool full_command) {
     << "  -m MUTSEL{PI_REG/MU_REG/RATE_REG/BL_REG} --tree-freq FILE" << endl
     << "                       Mutation-selection site model, estimated on the guide tree FILE" << endl
     << "                       (joint MAP estimate) with the strengths of the priors: PI_REG of the" << endl
-    << "                       generalized normal prior of the site frequencies (default: 0.91)," << endl
+    << "                       generalized normal prior of the site frequencies (default: 0.92)," << endl
     << "                       MU_REG of that of the exchangeabilities (default: 6.45), RATE_REG of" << endl
-    << "                       the log-normal prior of the site rates, 1/(2 sd^2) (default: 4.9; inf" << endl
+    << "                       the log-normal prior of the site rates, 1/(2 sd^2) (default: 4.33; inf" << endl
     << "                       for no site rates), BL_REG the rate of the exponential prior of the" << endl
     << "                       branch lengths (default: 0, none). Trailing ones can be left out," << endl
     << "                       e.g. MUTSEL{PI_REG}" << endl
