@@ -2,7 +2,6 @@
 
 #include "mutsel_wrapper.h"
 #include <algorithm>
-#include <cmath>
 
 #if !defined(USE_MUTSEL)
 void rust_mutsel(int32_t *parents,
@@ -211,10 +210,8 @@ std::string read_binary_site_model_file_internal(std::string &filename, std::vec
             site_model.push_back(i);
             for (int j = 0; j < 20; ++j)
             {
-                // Posterior draws can have valid frequencies below 1e-10.
-                // Preserve them exactly; only zero, negative, or non-finite values are invalid.
-                if (!(site_freq[i * 20 + j] > 0.0) || !std::isfinite(site_freq[i * 20 + j]))
-                    throw std::runtime_error("Frequencies must be finite and strictly positive");
+                if (site_freq[i * 20 + j] <= 1e-10)
+                    throw std::runtime_error("Frequencies must be strictly bigger than 1e-10");
             }
             double sum = 0;
             for (int j = 0; j < 20; ++j)
