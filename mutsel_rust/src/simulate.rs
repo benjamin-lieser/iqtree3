@@ -3,8 +3,10 @@
 //!   --sitemodel <run>.sitemodel --tree <newick>
 //!       The binary site model file IQ-TREE writes (and reads with --site-model-file) for any site-specific model:
 //!       per site pi and the 190 exchangeabilities R (upper triangle, row-major), Q_ab = R_ab pi_b, used as they are
-//!       (they carry the run's rate normalization, the tree its branch lengths). "DRAWS k [WEIGHTED]": k models per
-//!       site, one drawn per site and replicate (with the file's mixture weights, else uniformly).
+//!       (they carry the run's rate normalization, the tree its branch lengths). "DRAWS k [WEIGHTED]": k posterior draws per
+//!       site (the medians of k equal-mass strata), one drawn uniformly per site and replicate. The weights of a
+//!       WEIGHTED file are ignored: they are importance weights P_j / L_j(b0) for the likelihood of the tree search
+//!       (hmc::tree_draw_models), not the posterior probabilities of the draws.
 //!   --npz <run>.hmc.npz [--tree <newick>]
 //!       Posterior predictive simulation of a MUTSEL_BAYES run: every site of every replicate draws one of its
 //!       posterior samples (pi_samples, log_site_rates) under the fitted Mu and rate_scaling, on the npz tree (leaf i
@@ -37,7 +39,8 @@ const USAGE: &str = "usage: mutsel_simulate (--sitemodel <file> --tree <newick> 
 
 /// The binary site model file of IQ-TREE (write_binary_site_model_file in utils/mutsel_wrapper.cpp): the header
 /// ("UNUSED" or "DRAWS k [WEIGHTED]"), the number of models, all frequencies [models, 20], all exchangeabilities
-/// [models, 190] and, if WEIGHTED, the weight of every model, little-endian
+/// [models, 190] and, if WEIGHTED, the weight of every model (read, but unused: the draws are simulated with equal
+/// weights), little-endian
 fn read_sitemodel(path: &str) -> Result<SiteModels> {
     let bytes = std::fs::read(path).map_err(|e| format!("Could not read {}: {}", path, e))?;
     let mut pos = 0;
@@ -54,7 +57,9 @@ fn read_sitemodel(path: &str) -> Result<SiteModels> {
     let rates = f64s(take(num_models * 190 * 8)?);
     let mut words = header.split_whitespace();
     let draws = if words.next() == Some("DRAWS") { words.next().unwrap_or("").parse()? } else { 1 };
-    let weights = if words.next() == Some("WEIGHTED") { Some(f64s(take(num_models * 8)?)) } else { None };
+    if words.next() == Some("WEIGHTED") {
+        take(num_models * 8)?;
+    }
     if pos != bytes.len() || draws == 0 || num_models % draws != 0 {
         return Err(format!("{}: {} bytes, {} models with header {:?}", path, bytes.len(), num_models, header).into());
     }
@@ -71,7 +76,7 @@ fn read_sitemodel(path: &str) -> Result<SiteModels> {
         }
         SiteProcess::from_exchangeabilities(&R, &(pi / pi.sum()), 1.0)
     };
-    Ok(SiteModels { num_sites: num_models / draws, draws, weights, make: Box::new(make) })
+    Ok(SiteModels { num_sites: num_models / draws, draws, weights: None, make: Box::new(make) })
 }
 
 /// The posterior samples of a .hmc.npz (hmc::sample_internal): pi_samples [sites, draws, 20] and, with site rates,
@@ -169,7 +174,7 @@ fn main() -> Result<()> {
         }
         (Some(path), None, Some(tree)) => {
             let models = read_sitemodel(&path)?;
-            let source = format!("sitemodel, {} model(s) per site{}", models.draws, if models.weights.is_some() { ", weighted" } else { "" });
+            let source = format!("sitemodel, {} model(s) per site{}", models.draws, if models.draws > 1 { ", equally weighted" } else { "" });
             (Tree::from_newick(tree)?, models, source)
         }
         (None, Some(path), tree) if options.alignment.is_some() => {
