@@ -515,7 +515,7 @@ void ModelMarkov::computeTransMatrix(double time, double *trans_matrix, int mixt
 	double evol_time = time / total_num_subst;
 
 #if !defined(__ARM_NEON)
-    if (Params::getInstance().experimental) {
+    if (Params::getInstance().experimental && inv_eigenvectors_transposed) {
         double eval_exp[num_states];
         calculateExponentOfScalarMultiply(eigenvalues, num_states, evol_time, eval_exp);
         aTimesDiagonalBTimesTransposeOfC( eigenvectors, eval_exp
@@ -687,6 +687,10 @@ double ModelMarkov::dotProduct(const double* first
 
 
 void ModelMarkov::calculateSquareMatrixTranspose(const double* original, int rank, double* transpose) {
+    if (transpose == nullptr) {
+        // the per-pattern models of a ModelSet keep no transposed inverse eigenvectors
+        return;
+    }
     const double* originalEntry = original;
     for (int i=0; i<rank; ++i) {
         double* destEntry = transpose + i;
@@ -770,7 +774,7 @@ void ModelMarkov::computeTransDerv(double time, double *trans_matrix,
 	double evol_time = time / total_num_subst;
 
 #if !defined(__ARM_NEON)
-    if (Params::getInstance().experimental) {
+    if (Params::getInstance().experimental && inv_eigenvectors_transposed) {
         //James' version
         double eval_exp[num_states];
         calculateExponentOfScalarMultiply(eigenvalues, num_states, evol_time, eval_exp);

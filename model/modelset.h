@@ -163,6 +163,8 @@ public:
     	uint64_t mem = ModelMarkov::getMemoryRequired();
     	for (iterator it = begin(); it != end(); it++)
     		mem += (*it)->getMemoryRequired();
+    	// the per-pattern models keep no transposed inverse eigenvectors (see joinEigenMemory)
+    	mem -= (uint64_t)size() * num_states * num_states * sizeof(double);
     	return mem;
     }
 

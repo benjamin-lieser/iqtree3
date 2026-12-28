@@ -161,7 +161,6 @@ void ModelSet::decomposeRateMatrix()
         memcpy(&eigenvalues[m*num_states], &eigenvalues[(m-1)*num_states], sizeof(double)*num_states);
         memcpy(&eigenvectors[m*states2], &eigenvectors[(m-1)*states2], sizeof(double)*states2);
         memcpy(&inv_eigenvectors[m*states2], &inv_eigenvectors[(m-1)*states2], sizeof(double)*states2);
-        memcpy(&inv_eigenvectors_transposed[m*states2], &inv_eigenvectors_transposed[(m-1)*states2], sizeof(double)*states2);
     }
 
     double new_eval[num_states*vsize];
@@ -187,8 +186,6 @@ void ModelSet::decomposeRateMatrix()
         memcpy(&eigenvalues[ptn*num_states], new_eval, sizeof(double)*num_states*vsize);
         memcpy(&eigenvectors[ptn*states2], new_evec, sizeof(double)*states2*vsize);
         memcpy(&inv_eigenvectors[ptn*states2], new_inv_evec, sizeof(double)*states2*vsize);
-        calculateSquareMatrixTranspose(new_inv_evec, num_states
-                                       , &inv_eigenvectors_transposed[ptn*states2]);
     }
 }
 
@@ -230,7 +227,10 @@ void ModelSet::joinEigenMemory() {
     eigenvalues = aligned_alloc<double>(num_states*nmixtures);
     eigenvectors = aligned_alloc<double>(states2*nmixtures);
     inv_eigenvectors = aligned_alloc<double>(states2*nmixtures);
-    inv_eigenvectors_transposed = aligned_alloc<double>(states2*nmixtures);
+    // No transposed inverse eigenvectors: the site-specific likelihood kernels read eigenvalues,
+    // eigenvectors and inverse eigenvectors only, and ModelSet::computeTransMatrix is not supported.
+    // (The vectorised rearrangement in decomposeRateMatrix never filled it consistently either.)
+    // This saves num_states^2 doubles per pattern and posterior draw.
     
     // assigning memory for individual models
     size_t m = 0;
@@ -239,7 +239,6 @@ void ModelSet::joinEigenMemory() {
         memcpy(&eigenvalues[m*num_states], (*it)->eigenvalues, num_states*sizeof(double));
         memcpy(&eigenvectors[m*states2], (*it)->eigenvectors, states2*sizeof(double));
         memcpy(&inv_eigenvectors[m*states2], (*it)->inv_eigenvectors, states2*sizeof(double));
-        memcpy(&inv_eigenvectors_transposed[m*states2], (*it)->inv_eigenvectors_transposed, states2*sizeof(double));
         // then delete
         aligned_free((*it)->eigenvalues);
         aligned_free((*it)->eigenvectors);
@@ -250,7 +249,7 @@ void ModelSet::joinEigenMemory() {
         (*it)->eigenvalues = &eigenvalues[m*num_states];
         (*it)->eigenvectors = &eigenvectors[m*states2];
         (*it)->inv_eigenvectors = &inv_eigenvectors[m*states2];
-        (*it)->inv_eigenvectors_transposed = &inv_eigenvectors_transposed[m*states2];
+        (*it)->inv_eigenvectors_transposed = nullptr;
     }
     
     // copy dummy values
@@ -258,6 +257,5 @@ void ModelSet::joinEigenMemory() {
         memcpy(&eigenvalues[m*num_states], &eigenvalues[(m-1)*num_states], sizeof(double)*num_states);
         memcpy(&eigenvectors[m*states2], &eigenvectors[(m-1)*states2], sizeof(double)*states2);
         memcpy(&inv_eigenvectors[m*states2], &inv_eigenvectors[(m-1)*states2], sizeof(double)*states2);
-        memcpy(&inv_eigenvectors_transposed[m*states2], &inv_eigenvectors_transposed[(m-1)*states2], sizeof(double)*states2);
     }
 }
