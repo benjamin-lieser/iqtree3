@@ -18,6 +18,9 @@
 
 
 #include "modelset.h"
+#if defined(__linux__)
+#include <malloc.h> // malloc_trim
+#endif
 
 ModelSet::ModelSet(const char *model_name, PhyloTree *tree) : ModelMarkov(tree)
 {
@@ -260,4 +263,12 @@ void ModelSet::joinEigenMemory() {
         memcpy(&inv_eigenvectors[m*states2], &inv_eigenvectors[(m-1)*states2], sizeof(double)*states2);
         memcpy(&inv_eigenvectors_transposed[m*states2], &inv_eigenvectors_transposed[(m-1)*states2], sizeof(double)*states2);
     }
+
+#if defined(__GLIBC__)
+    // The per-pattern models' own eigen arrays freed above are small heap chunks lying between the
+    // models' live allocations (object, rates, state_freq), so free() never returns them to the OS:
+    // with one model per pattern (and posterior draw) they stay resident, about 9.8 KB per model.
+    // malloc_trim releases every whole free page inside the heap.
+    malloc_trim(0);
+#endif
 }
