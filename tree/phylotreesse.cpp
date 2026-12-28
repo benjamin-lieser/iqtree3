@@ -47,6 +47,14 @@ void PhyloTree::setNumThreads(int threadCount) {
     }
     this->num_threads = threadCount;
     this->num_packets = (num_threads==1) ? 1 : (num_threads*PACKETS_PER_THREAD);
+    // --lh-packet-size: packets of about this many patterns (a multiple of the thread count, as
+    // computeBounds expects), so that the data of a packet stays in cache across the nodes of a traversal
+    size_t packet_size = Params::getInstance().lh_packet_size;
+    if (packet_size > 0 && !isSuperTree() && aln != nullptr) {
+        size_t per_wave = packet_size * num_threads;
+        size_t waves = (aln->getNPattern() + per_wave - 1) / per_wave;
+        num_packets = max(num_packets, (int)(waves * num_threads));
+    }
 }
 
 void PhyloTree::setParsimonyKernel(LikelihoodKernel lk) {

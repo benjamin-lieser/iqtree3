@@ -2024,6 +2024,14 @@ public:
     bool kernel_nonrev;
 
     /**
+     * --lh-packet-size: target number of alignment patterns per likelihood packet (0 = default:
+     * 2 packets per thread). Small packets keep the per-pattern data of one packet (notably the
+     * per-pattern eigenvectors of site-specific models) in cache while every node of a traversal
+     * is computed on it.
+     */
+    int lh_packet_size;
+
+    /**
      	 	WSL_NONE: do not print anything
             WSL_SITE: print site log-likelihood
             WSL_RATECAT: print site log-likelihood per rate category

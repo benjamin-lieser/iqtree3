@@ -3119,6 +3119,16 @@ void parseArg(int argc, char *argv[], Params &params) {
                 continue;
             }
 
+            if (strcmp(argv[cnt], "--lh-packet-size") == 0) {
+                cnt++;
+                if (cnt >= argc)
+                    throw "Use --lh-packet-size <number of patterns per likelihood packet>";
+                params.lh_packet_size = convert_int(argv[cnt]);
+                if (params.lh_packet_size < 0)
+                    throw "--lh-packet-size must be non-negative";
+                continue;
+            }
+
 			if (strcmp(argv[cnt], "-f") == 0) {
 				cnt++;
 				if (cnt >= argc)
@@ -7345,6 +7355,7 @@ void Params::setDefault() {
     lk_safe_scaling = false;
     numseq_safe_scaling = 2000;
     kernel_nonrev = false;
+    lh_packet_size = 0;
     print_site_lh = WSL_NONE;
     print_partition_lh = false;
     print_marginal_prob = false;
