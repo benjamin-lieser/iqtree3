@@ -61,51 +61,42 @@ int ModelSet::getPtnModelID(int ptn)
 
 
 double ModelSet::computeTrans(double time, int model_id, int state1, int state2) {
-    if (phylo_tree->vector_size == 1) {
-        return at(model_id)->computeTrans(time, state1, state2);
+    // compact symmetric form (see decomposeRateMatrix):
+    // P(t)[s1][s2] = w[s1]/w[s2] * sum_k V[s1][k] V[s2][k] exp(lambda_k t)
+    size_t vsize = max(phylo_tree->vector_size, (size_t)1);
+    size_t lane = model_id % vsize;
+    size_t start = model_id - lane;
+    const double *V = &eigenvectors[start*num_states*num_states + lane];
+    const double *w = &eigen_row_scale[start*num_states + lane];
+    const double *eval = &eigenvalues[start*num_states + lane];
+    const double *V1 = V + state1*num_states*vsize, *V2 = V + state2*num_states*vsize;
+    double trans_prob = 0.0;
+    for (size_t k = 0; k < num_states; k++) {
+        trans_prob += V1[k*vsize] * V2[k*vsize] * exp(time * eval[k*vsize]);
     }
-	// temporary fix problem with vectorized eigenvectors
-	int i;
-    int vsize = phylo_tree->vector_size;
-    int states_vsize = num_states*vsize;
-    int model_vec_id = model_id % vsize;
-    int start_ptn = model_id - model_vec_id;
-    double *evec = &eigenvectors[start_ptn*num_states*num_states + model_vec_id + state1*num_states*vsize];
-    double *inv_evec = &inv_eigenvectors[start_ptn*num_states*num_states + model_vec_id + state2*vsize];
-    double *eval = &eigenvalues[start_ptn*num_states + model_vec_id];
-	double trans_prob = 0.0;
-	for (i = 0; i < states_vsize; i+=vsize) {
-        double val = eval[i];
-		double trans = evec[i] * inv_evec[i*num_states] * exp(time * val);
-		trans_prob += trans;
-	}
-	return trans_prob;
+    return trans_prob * w[state1*vsize] / w[state2*vsize];
 }
 
 double ModelSet::computeTrans(double time, int model_id, int state1, int state2, double &derv1, double &derv2) {
-    if (phylo_tree->vector_size == 1) {
-        return at(model_id)->computeTrans(time, state1, state2, derv1, derv2);
+    size_t vsize = max(phylo_tree->vector_size, (size_t)1);
+    size_t lane = model_id % vsize;
+    size_t start = model_id - lane;
+    const double *V = &eigenvectors[start*num_states*num_states + lane];
+    const double *w = &eigen_row_scale[start*num_states + lane];
+    const double *eval = &eigenvalues[start*num_states + lane];
+    const double *V1 = V + state1*num_states*vsize, *V2 = V + state2*num_states*vsize;
+    double ratio = w[state1*vsize] / w[state2*vsize];
+    double trans_prob = 0.0;
+    derv1 = derv2 = 0.0;
+    for (size_t k = 0; k < num_states; k++) {
+        double val = eval[k*vsize];
+        double trans = V1[k*vsize] * V2[k*vsize] * exp(time * val) * ratio;
+        double trans2 = trans * val;
+        trans_prob += trans;
+        derv1 += trans2;
+        derv2 += trans2 * val;
     }
-	// temporary fix problem with vectorized eigenvectors
-	int i;
-    int vsize = phylo_tree->vector_size;
-    int states_vsize = num_states*vsize;
-    int model_vec_id = model_id % vsize;
-    int start_ptn = model_id - model_vec_id;
-    double *evec = &eigenvectors[start_ptn*num_states*num_states + model_vec_id + state1*num_states*vsize];
-    double *inv_evec = &inv_eigenvectors[start_ptn*num_states*num_states + model_vec_id + state2*vsize];
-    double *eval = &eigenvalues[start_ptn*num_states + model_vec_id];
-	double trans_prob = 0.0;
-	derv1 = derv2 = 0.0;
-	for (i = 0; i < states_vsize; i+=vsize) {
-        double val = eval[i];
-		double trans = evec[i] * inv_evec[i*num_states] * exp(time * val);
-		double trans2 = trans * val;
-		trans_prob += trans;
-		derv1 += trans2;
-		derv2 += trans2 * val;
-	}
-	return trans_prob;
+    return trans_prob;
 }
 
 int ModelSet::getNDim()
@@ -145,50 +136,68 @@ void ModelSet::decomposeRateMatrix()
     if (empty()) {
         return;
     }
-    for (iterator it = begin(); it != end(); it++) {
-        (*it)->decomposeRateMatrix();
+    if (!eigen_row_scale) {
+        joinEigenMemory();
     }
-	if (phylo_tree->vector_size == 1)
-		return;
-	// rearrange eigen to obey vector_size
-	size_t vsize = phylo_tree->vector_size;
-	size_t states2 = num_states*num_states;
-
-    size_t max_size = get_safe_upper_limit(size());
-
-    // copy dummy values
-    for (size_t m = size(); m < max_size; m++) {
-        memcpy(&eigenvalues[m*num_states], &eigenvalues[(m-1)*num_states], sizeof(double)*num_states);
-        memcpy(&eigenvectors[m*states2], &eigenvectors[(m-1)*states2], sizeof(double)*states2);
-        memcpy(&inv_eigenvectors[m*states2], &inv_eigenvectors[(m-1)*states2], sizeof(double)*states2);
-        memcpy(&inv_eigenvectors_transposed[m*states2], &inv_eigenvectors_transposed[(m-1)*states2], sizeof(double)*states2);
-    }
-
-    double new_eval[num_states*vsize];
-    double new_evec[states2*vsize];
-    double new_inv_evec[states2*vsize];
-
-    for (size_t ptn = 0; ptn < size(); ptn += vsize) {
-        double *eval_ptr = &eigenvalues[ptn*num_states];
-        double *evec_ptr = &eigenvectors[ptn*states2];
-        double *inv_evec_ptr = &inv_eigenvectors[ptn*states2];
-        for (size_t i = 0; i < vsize; i++) {
-            for (size_t x = 0; x < num_states; x++)
-                new_eval[x*vsize+i] = eval_ptr[x];
-            for (size_t x = 0; x < states2; x++) {
-                new_evec[x*vsize+i] = evec_ptr[x];
-                new_inv_evec[x*vsize+i] = inv_evec_ptr[x];
-            }
-            eval_ptr += num_states;
-            evec_ptr += states2;
-            inv_evec_ptr += states2;
+    // Every model is decomposed into a scratch buffer and stored in the compact symmetric form
+    //   U = diag(w) V,  U^-1 = V^T diag(1/w),  V orthogonal, w_x = 1/sqrt(pi_x),
+    // which is what both reversible decompositions (Eigen3 and eigensystem_sym) produce:
+    // eigenvectors holds V, eigen_row_scale holds w, laid out like the eigenvalues, and the
+    // inverse eigenvectors are not stored. w and V are read off the computed inverse, whose
+    // column x is s_x V[x][.] with |V[x][.]| = 1, and checked against the computed eigenvectors.
+    // The models of a block of vector_size patterns are interleaved: entry j of model m is at
+    // (m - m % vsize) * len + j * vsize + m % vsize.
+    size_t nmodels = size();
+    size_t nmixtures = get_safe_upper_limit(nmodels);
+    size_t vsize = max(phylo_tree->vector_size, (size_t)1);
+    ASSERT(nmixtures % vsize == 0);
+    size_t n = num_states, states2 = n*n;
+    double *eval = aligned_alloc<double>(n);
+    double *evec = aligned_alloc<double>(states2);
+    double *inv_evec = aligned_alloc<double>(states2);
+    double *inv_evec_t = aligned_alloc<double>(states2);
+    double max_dev = 0.0;
+    for (size_t m = 0; m < nmixtures; m++) {
+        if (m < nmodels) {
+            // padding models (m >= nmodels) repeat the last one, still in the scratch buffer
+            ModelMarkov *model = at(m);
+            model->eigenvalues = eval;
+            model->eigenvectors = evec;
+            model->inv_eigenvectors = inv_evec;
+            model->inv_eigenvectors_transposed = inv_evec_t;
+            model->decomposeRateMatrix();
+            model->eigenvalues = model->eigenvectors = nullptr;
+            model->inv_eigenvectors = model->inv_eigenvectors_transposed = nullptr;
         }
-        // copy new values
-        memcpy(&eigenvalues[ptn*num_states], new_eval, sizeof(double)*num_states*vsize);
-        memcpy(&eigenvectors[ptn*states2], new_evec, sizeof(double)*states2*vsize);
-        memcpy(&inv_eigenvectors[ptn*states2], new_inv_evec, sizeof(double)*states2*vsize);
-        calculateSquareMatrixTranspose(new_inv_evec, num_states
-                                       , &inv_eigenvectors_transposed[ptn*states2]);
+        size_t lane = m % vsize, start = m - lane;
+        double *eval_out = &eigenvalues[start*n + lane];
+        double *V_out = &eigenvectors[start*states2 + lane];
+        double *w_out = &eigen_row_scale[start*n + lane];
+        for (size_t k = 0; k < n; k++)
+            eval_out[k*vsize] = eval[k];
+        for (size_t x = 0; x < n; x++) {
+            double s2 = 0.0, row_max = 0.0;
+            for (size_t k = 0; k < n; k++) {
+                s2 += inv_evec[k*n+x] * inv_evec[k*n+x];
+                row_max = max(row_max, fabs(evec[x*n+k]));
+            }
+            double s = sqrt(s2);
+            ASSERT(s > 0.0);
+            w_out[x*vsize] = 1.0 / s;
+            for (size_t k = 0; k < n; k++) {
+                double v = inv_evec[k*n+x] / s;
+                V_out[(x*n+k)*vsize] = v;
+                max_dev = max(max_dev, fabs(v / s - evec[x*n+k]) / (1.0 + row_max));
+            }
+        }
+    }
+    aligned_free(inv_evec_t);
+    aligned_free(inv_evec);
+    aligned_free(evec);
+    aligned_free(eval);
+    if (max_dev > 1e-6) {
+        outError("Site-specific model: eigenvectors are not in the symmetric form of a reversible model (deviation "
+                 + convertDoubleToString(max_dev) + ")");
     }
 }
 
@@ -216,6 +225,7 @@ ModelSet::~ModelSet()
         (*rit)->inv_eigenvectors_transposed = nullptr;
         delete (*rit);
     }
+    aligned_free(eigen_row_scale);
 }
 
 void ModelSet::joinEigenMemory() {
@@ -224,40 +234,19 @@ void ModelSet::joinEigenMemory() {
     aligned_free(eigenvectors);
     aligned_free(inv_eigenvectors);
     aligned_free(inv_eigenvectors_transposed);
-    
-    size_t states2 = num_states*num_states;
-    
+    aligned_free(eigen_row_scale);
+
+    // compact symmetric form, see decomposeRateMatrix: eigenvalues, V and w only
     eigenvalues = aligned_alloc<double>(num_states*nmixtures);
-    eigenvectors = aligned_alloc<double>(states2*nmixtures);
-    inv_eigenvectors = aligned_alloc<double>(states2*nmixtures);
-    inv_eigenvectors_transposed = aligned_alloc<double>(states2*nmixtures);
-    
-    // assigning memory for individual models
-    size_t m = 0;
-    for (iterator it = begin(); it != end(); it++, m++) {
-        // first copy memory for eigen stuffs
-        memcpy(&eigenvalues[m*num_states], (*it)->eigenvalues, num_states*sizeof(double));
-        memcpy(&eigenvectors[m*states2], (*it)->eigenvectors, states2*sizeof(double));
-        memcpy(&inv_eigenvectors[m*states2], (*it)->inv_eigenvectors, states2*sizeof(double));
-        memcpy(&inv_eigenvectors_transposed[m*states2], (*it)->inv_eigenvectors_transposed, states2*sizeof(double));
-        // then delete
+    eigenvectors = aligned_alloc<double>(num_states*num_states*nmixtures);
+    eigen_row_scale = aligned_alloc<double>(num_states*nmixtures);
+
+    // the per-pattern models keep no eigen arrays: decomposeRateMatrix decomposes them one by one
+    // into a scratch buffer
+    for (iterator it = begin(); it != end(); it++) {
         aligned_free((*it)->eigenvalues);
         aligned_free((*it)->eigenvectors);
         aligned_free((*it)->inv_eigenvectors);
         aligned_free((*it)->inv_eigenvectors_transposed);
-        
-        // and assign new memory
-        (*it)->eigenvalues = &eigenvalues[m*num_states];
-        (*it)->eigenvectors = &eigenvectors[m*states2];
-        (*it)->inv_eigenvectors = &inv_eigenvectors[m*states2];
-        (*it)->inv_eigenvectors_transposed = &inv_eigenvectors_transposed[m*states2];
-    }
-    
-    // copy dummy values
-    for (m = size(); m < nmixtures; m++) {
-        memcpy(&eigenvalues[m*num_states], &eigenvalues[(m-1)*num_states], sizeof(double)*num_states);
-        memcpy(&eigenvectors[m*states2], &eigenvectors[(m-1)*states2], sizeof(double)*states2);
-        memcpy(&inv_eigenvectors[m*states2], &inv_eigenvectors[(m-1)*states2], sizeof(double)*states2);
-        memcpy(&inv_eigenvectors_transposed[m*states2], &inv_eigenvectors_transposed[(m-1)*states2], sizeof(double)*states2);
     }
 }

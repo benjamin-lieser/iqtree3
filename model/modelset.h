@@ -163,13 +163,29 @@ public:
     	uint64_t mem = ModelMarkov::getMemoryRequired();
     	for (iterator it = begin(); it != end(); it++)
     		mem += (*it)->getMemoryRequired();
+    	// compact symmetric form: per model V and w instead of eigenvectors, inverse and its transpose
+    	mem -= (uint64_t)size() * (2 * num_states * num_states - num_states) * sizeof(double);
     	return mem;
     }
+
+    /**
+     * eigenvectors are stored in the compact symmetric form U = diag(w) V, U^-1 = V^T diag(1/w)
+     * (getEigenvectors() returns V, getInverseEigenvectors() nullptr)
+     * @return the row scales w = 1/sqrt(pi), laid out like the eigenvalues
+     */
+    virtual double *getEigenvectorRowScales() const { return eigen_row_scale; }
 
     /**
         join memory for eigen into one chunk
     */
     void joinEigenMemory();
+
+protected:
+
+    /** row scales w = 1/sqrt(pi) of the compact symmetric eigenvectors, see decomposeRateMatrix */
+    double *eigen_row_scale = nullptr;
+
+public:
 
 protected:
 	

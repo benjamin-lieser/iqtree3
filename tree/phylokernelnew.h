@@ -838,6 +838,69 @@ inline void dotProductExp(VectorClass *A, VectorClass *B, Numeric D, VectorClass
         X = mul_add(exp(A[i]*D), B[i], X);
 }
 
+/**
+    Site-specific models store the eigenvectors in the compact symmetric form U = diag(w) V,
+    U^-1 = V^T diag(1/w) (ModelSet::decomposeRateMatrix). For two eigen-space vectors L, R
+    (already multiplied by exp(lambda t)) this computes the eigen-space partial likelihood
+    X = U^-1 ((U L) .* (U R)), i.e. X[i] = sum_x V[x][i] * w[x] * (V[x].L) * (V[x].R),
+    reading every row of V once (instead of U for the products and U^-1 for the back transform).
+    @param V N x N matrix, row major
+    @param w row scales
+    @param[out] X result of size N
+    @param[in,out] Xmax max(Xmax, |X|) if MAX
+*/
+#ifdef KERNEL_FIX_STATES
+template <class VectorClass, const size_t N, const bool MAX>
+inline void siteModelProductDual(VectorClass *V, VectorClass *w, VectorClass *L, VectorClass *R, VectorClass *X, VectorClass &Xmax)
+#else
+template <class VectorClass, const bool MAX>
+inline void siteModelProductDual(VectorClass *V, VectorClass *w, VectorClass *L, VectorClass *R, VectorClass *X, VectorClass &Xmax, size_t N)
+#endif
+{
+    size_t i, x;
+    for (i = 0; i < N; i++)
+        X[i] = 0.0;
+    for (x = 0; x < N; x++) {
+        VectorClass *row = V + x*N;
+        VectorClass a = row[0]*L[0];
+        VectorClass b = row[0]*R[0];
+        for (i = 1; i < N; i++) {
+            a = mul_add(row[i], L[i], a);
+            b = mul_add(row[i], R[i], b);
+        }
+        VectorClass c = a * b * w[x];
+        for (i = 0; i < N; i++)
+            X[i] = mul_add(row[i], c, X[i]);
+    }
+    if (MAX) {
+        for (i = 0; i < N; i++)
+            Xmax = max(Xmax, abs(X[i]));
+    }
+}
+
+/**
+    back transform of a state-space vector A for the compact symmetric form (see siteModelProductDual):
+    X = U^-1 A, i.e. X[i] = sum_x V[x][i] * A[x] / w[x]
+*/
+#ifdef KERNEL_FIX_STATES
+template <class VectorClass, const size_t N>
+inline void siteModelProductInv(VectorClass *A, VectorClass *V, VectorClass *w, VectorClass *X)
+#else
+template <class VectorClass>
+inline void siteModelProductInv(VectorClass *A, VectorClass *V, VectorClass *w, VectorClass *X, size_t N)
+#endif
+{
+    size_t i, x;
+    for (i = 0; i < N; i++)
+        X[i] = 0.0;
+    for (x = 0; x < N; x++) {
+        VectorClass *row = V + x*N;
+        VectorClass c = A[x] / w[x];
+        for (i = 0; i < N; i++)
+            X[i] = mul_add(row[i], c, X[i]);
+    }
+}
+
 /* #ifdef KERNEL_FIX_STATES
 template <class VectorClass, const bool SAFE_NUMERIC, const size_t nstates>
 inline void scaleLikelihood(VectorClass &lh_max, double *invar, double *dad_partial_lh, UBYTE *dad_scale_num,
@@ -1339,8 +1402,10 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
     size_t scale_size = SAFE_NUMERIC ? (ptn_upper-ptn_lower) * ncat_mix : (ptn_upper-ptn_lower);
 
 	double *evec = model->getEigenvectors();
-	double *inv_evec = model->getInverseEigenvectors();
-	ASSERT(inv_evec && evec);
+    // site-specific models: compact symmetric eigenvectors, evec = V and evec_scale = the row scales w
+	double *inv_evec = SITE_MODEL ? nullptr : model->getInverseEigenvectors();
+	double *evec_scale = SITE_MODEL ? model->getEigenvectorRowScales() : nullptr;
+	ASSERT(evec && (SITE_MODEL ? evec_scale != nullptr : inv_evec != nullptr));
 	double *eval = model->getEigenvalues();
     size_t num_leaves = 0;
 
@@ -1432,6 +1497,7 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
             VectorClass *expchild = partial_lh_all + block;
             const VectorClass *eval_ptr = (VectorClass*) &eval[ptn*ndraws*nstates];
             VectorClass *evec_ptr = (VectorClass*) &evec[ptn*ndraws*states_square];
+            VectorClass *w_ptr = SITE_MODEL ? (VectorClass*) &evec_scale[ptn*ndraws*nstates] : nullptr;
             double *len_child = len_children;
             VectorClass vchild;
 
@@ -1458,7 +1524,7 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
 #else
                                 dotProductVec<VectorClass, VectorClass, FMA>(expchild, this_evec, vchild, nstates);
 #endif
-                                partial_lh[x] *= vchild;
+                                partial_lh[x] *= vchild * w_ptr[c*eval_step+x]; // (U e)[x] = w[x] (V e)[x]
                             }
                             partial_lh += nstates;
                         }
@@ -1485,7 +1551,7 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
 #else
                                 dotProductVec<VectorClass, VectorClass, FMA>(expchild, this_evec, vchild, nstates);
 #endif
-                                partial_lh[x] *= vchild;
+                                partial_lh[x] *= vchild * w_ptr[c*eval_step+x]; // (U e)[x] = w[x] (V e)[x]
                             }
                             partial_lh += nstates;
                             partial_lh_child += nstates;
@@ -1611,14 +1677,16 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
             VectorClass *partial_lh_tmp = partial_lh_all;
             VectorClass *partial_lh = (VectorClass*)(dad_branch->partial_lh + (ptn*block));
             VectorClass lh_max = 0.0;
-            double *inv_evec_ptr = SITE_MODEL ? &inv_evec[ptn*ndraws*states_square] : nullptr;
+            double *inv_evec_ptr = nullptr;
             for (size_t c = 0; c < ncat_mix; c++) {
                 if (SITE_MODEL) {
-                    // compute dot-product with inv_eigenvector
+                    // back transform with the compact symmetric eigenvectors
+                    VectorClass *V_ptr = (VectorClass*) &evec[ptn*ndraws*states_square] + c*evec_step;
+                    VectorClass *w_ptr = (VectorClass*) &evec_scale[ptn*ndraws*nstates] + c*eval_step;
 #ifdef KERNEL_FIX_STATES
-                    productVecMat<VectorClass, VectorClass, nstates, FMA>(partial_lh_tmp, (VectorClass*)inv_evec_ptr + c*evec_step, partial_lh);
+                    siteModelProductInv<VectorClass, nstates>(partial_lh_tmp, V_ptr, w_ptr, partial_lh);
 #else
-                    productVecMat<VectorClass, VectorClass, FMA> (partial_lh_tmp, (VectorClass*)inv_evec_ptr + c*evec_step, partial_lh, nstates);
+                    siteModelProductInv<VectorClass>(partial_lh_tmp, V_ptr, w_ptr, partial_lh, nstates);
 #endif
                 } else {
                     inv_evec_ptr = inv_evec + mix_addr_malign[c];
@@ -1663,27 +1731,19 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
                 const VectorClass *vright = (VectorClass*) &partial_lh_right[ptn*ndraws*nstates];
                 const VectorClass *eval_ptr = (VectorClass*) &eval[ptn*ndraws*nstates];
                 VectorClass *evec_ptr = (VectorClass*) &evec[ptn*ndraws*states_square];
-                VectorClass *inv_evec_ptr = (VectorClass*) &inv_evec[ptn*ndraws*states_square];
+                VectorClass *w_ptr = (VectorClass*) &evec_scale[ptn*ndraws*nstates];
+                VectorClass no_max = 0.0;
                 for (size_t c = 0; c < ncat; c++) {
                     for (size_t i = 0; i < nstates; i++) {
                         expleft[i] = exp(eval_ptr[c*eval_step+i]*len_left[c]) * vleft[c*eval_step+i];
                         expright[i] = exp(eval_ptr[c*eval_step+i]*len_right[c]) * vright[c*eval_step+i];
 
                     }
-                    // compute real partial likelihood vector
-                    for (size_t x = 0; x < nstates; x++) {
-                        VectorClass *this_evec = evec_ptr + c*evec_step + x*nstates;
+                    // partial likelihood U^-1 ((U L) .* (U R)) with the compact symmetric eigenvectors
 #ifdef KERNEL_FIX_STATES
-                        dotProductDualVec<VectorClass, VectorClass, nstates, FMA>(this_evec, expleft, this_evec, expright, partial_lh_tmp[x]);
+                    siteModelProductDual<VectorClass, nstates, false>(evec_ptr + c*evec_step, w_ptr + c*eval_step, expleft, expright, partial_lh, no_max);
 #else
-                        dotProductDualVec<VectorClass, VectorClass, FMA>(this_evec, expleft, this_evec, expright, partial_lh_tmp[x], nstates);
-#endif
-                    }
-                    // compute dot-product with inv_eigenvector
-#ifdef KERNEL_FIX_STATES
-                    productVecMat<VectorClass, VectorClass, nstates, FMA>(partial_lh_tmp, inv_evec_ptr + c*evec_step, partial_lh);
-#else
-                    productVecMat<VectorClass, VectorClass, FMA> (partial_lh_tmp, inv_evec_ptr + c*evec_step, partial_lh, nstates);
+                    siteModelProductDual<VectorClass, false>(evec_ptr + c*evec_step, w_ptr + c*eval_step, expleft, expright, partial_lh, no_max, nstates);
 #endif
                     partial_lh += nstates;
                 } // FOR category
@@ -1781,26 +1841,17 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
                 const VectorClass *vleft = (VectorClass*)&partial_lh_left[ptn*ndraws*nstates];
                 const VectorClass *eval_ptr = (VectorClass*) &eval[ptn*ndraws*nstates];
                 VectorClass *evec_ptr = (VectorClass*) &evec[ptn*ndraws*states_square];
-                VectorClass *inv_evec_ptr = (VectorClass*) &inv_evec[ptn*ndraws*states_square];
+                VectorClass *w_ptr = (VectorClass*) &evec_scale[ptn*ndraws*nstates];
                 for (size_t c = 0; c < ncat; c++) {
                     for (size_t i = 0; i < nstates; i++) {
                         expleft[i] = exp(eval_ptr[c*eval_step+i]*len_left[c]) * vleft[c*eval_step+i];
                         expright[i] = exp(eval_ptr[c*eval_step+i]*len_right[c]) * partial_lh_right[i];
                     }
-                    // compute real partial likelihood vector
-                    for (size_t x = 0; x < nstates; x++) {
-                        VectorClass *this_evec = evec_ptr + c*evec_step + x*nstates;
+                    // partial likelihood U^-1 ((U L) .* (U R)) with the compact symmetric eigenvectors
 #ifdef KERNEL_FIX_STATES
-                        dotProductDualVec<VectorClass, VectorClass, nstates, FMA>(this_evec, expleft, this_evec, expright, partial_lh_tmp[x]);
+                    siteModelProductDual<VectorClass, nstates, true>(evec_ptr + c*evec_step, w_ptr + c*eval_step, expleft, expright, partial_lh, lh_max);
 #else
-                        dotProductDualVec<VectorClass, VectorClass, FMA>(this_evec, expleft, this_evec, expright, partial_lh_tmp[x], nstates);
-#endif
-                    }
-                    // compute dot-product with inv_eigenvector
-#ifdef KERNEL_FIX_STATES
-                    productVecMat<VectorClass, VectorClass, nstates, FMA>(partial_lh_tmp, inv_evec_ptr + c*evec_step, partial_lh, lh_max);
-#else
-                    productVecMat<VectorClass, VectorClass, FMA> (partial_lh_tmp, inv_evec_ptr + c*evec_step, partial_lh, lh_max, nstates);
+                    siteModelProductDual<VectorClass, true>(evec_ptr + c*evec_step, w_ptr + c*eval_step, expleft, expright, partial_lh, lh_max, nstates);
 #endif
                     // check if one should scale partial likelihoods
                     if (SAFE_NUMERIC) {
@@ -1939,13 +1990,13 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
 
             double *eleft_ptr = eleft;
             double *eright_ptr = eright;
-            VectorClass *expleft, *expright, *eval_ptr, *evec_ptr, *inv_evec_ptr;
+            VectorClass *expleft, *expright, *eval_ptr, *evec_ptr, *w_ptr;
             if (SITE_MODEL) {
                 expleft = partial_lh_tmp + nstates;
                 expright = expleft + nstates;
                 eval_ptr = (VectorClass*) &eval[ptn*ndraws*nstates];
                 evec_ptr = (VectorClass*) &evec[ptn*ndraws*states_square];
-                inv_evec_ptr = (VectorClass*) &inv_evec[ptn*ndraws*states_square];
+                w_ptr = (VectorClass*) &evec_scale[ptn*ndraws*nstates];
             }
 
 			for (size_t c = 0; c < ncat_mix; c++) {
@@ -1961,18 +2012,11 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
                         expleft[i] = exp(eval_ptr[c*eval_step+i]*len_left[c]) * partial_lh_left[i];
                         expright[i] = exp(eval_ptr[c*eval_step+i]*len_right[c]) * partial_lh_right[i];
                     }
-                    for (size_t x = 0; x < nstates; x++) {
-                        VectorClass *this_evec = evec_ptr + c*evec_step + x*nstates;
+                    // partial likelihood U^-1 ((U L) .* (U R)) with the compact symmetric eigenvectors
 #ifdef KERNEL_FIX_STATES
-                        dotProductDualVec<VectorClass, VectorClass, nstates, FMA>(this_evec, expleft, this_evec, expright, partial_lh_tmp[x]);
+                    siteModelProductDual<VectorClass, nstates, true>(evec_ptr + c*evec_step, w_ptr + c*eval_step, expleft, expright, partial_lh, lh_max);
 #else
-                        dotProductDualVec<VectorClass, VectorClass, FMA>(this_evec, expleft, this_evec, expright, partial_lh_tmp[x], nstates);
-#endif
-                    }
-#ifdef KERNEL_FIX_STATES
-                    productVecMat<VectorClass, VectorClass, nstates, FMA>(partial_lh_tmp, inv_evec_ptr + c*evec_step, partial_lh, lh_max);
-#else
-                    productVecMat<VectorClass, VectorClass, FMA> (partial_lh_tmp, inv_evec_ptr + c*evec_step, partial_lh, lh_max, nstates);
+                    siteModelProductDual<VectorClass, true>(evec_ptr + c*evec_step, w_ptr + c*eval_step, expleft, expright, partial_lh, lh_max, nstates);
 #endif
                 } else {
                     // normal model

@@ -382,6 +382,15 @@ public:
         return nullptr;
     }
 
+    /**
+     * site-specific models (ModelSet) store the eigenvectors in the compact symmetric form
+     * U = diag(w) V, U^-1 = V^T diag(1/w): getEigenvectors() returns V and this the row scales w
+     * @return the row scales w, or nullptr for models storing U and U^-1
+     */
+    virtual double *getEigenvectorRowScales() const {
+        return nullptr;
+    }
+
     
     /**
      * compute the memory size for the model, can be large for site-specific models

@@ -271,7 +271,9 @@ void PhyloTree::computeTipPartialLikelihood() {
             double *partial_lh = tip_partial_lh + (tip_block_size*nodeid);
             for (size_t ptn_draw = 0; ptn_draw < max_nptn*num_draws; ptn_draw+=vector_size, partial_lh += nstates*vector_size) {
                 size_t ptn = (ptn_draw / (vector_size*num_draws)) * vector_size;
-                const double *inv_evec = &model->getInverseEigenvectors()[ptn_draw*nstates*nstates];
+                // compact symmetric eigenvectors (ModelSet): U^-1[i][x] = V[x][i] / w[x]
+                const double *V_ev = &model->getEigenvectors()[ptn_draw*nstates*nstates];
+                const double *w_ev = &model->getEigenvectorRowScales()[ptn_draw*nstates];
                 for (int v = 0; v < vector_size; v++) {
                     int state = 0;
                     if (ptn+v < nptn) {
@@ -283,13 +285,13 @@ void PhyloTree::computeTipPartialLikelihood() {
                     }
                     if (state < nstates) {
                         for (int i = 0; i < nstates; i++)
-                            partial_lh[(i*vector_size)+v] = inv_evec[((i*nstates)+state)*vector_size+v];
+                            partial_lh[(i*vector_size)+v] = V_ev[((state*nstates)+i)*vector_size+v] / w_ev[state*vector_size+v];
                     } else if (state == aln->STATE_UNKNOWN) {
                         // special treatment for unknown char
                         for (int i = 0; i < nstates; i++) {
                             double lh_unknown = 0.0;
                             for (int x = 0; x < nstates; x++) {
-                                lh_unknown += inv_evec[(((i*nstates)+x)*vector_size)+v];
+                                lh_unknown += V_ev[(((x*nstates)+i)*vector_size)+v] / w_ev[x*vector_size+v];
                             }
                             partial_lh[(i*vector_size)+v] = lh_unknown;
                         }
@@ -309,7 +311,7 @@ void PhyloTree::computeTipPartialLikelihood() {
                                     lh_ambiguous = 0.0;
                                     for (int x = 0; x < nstates; x++)
                                         if ((cstate) & (1 << x))
-                                            lh_ambiguous += inv_evec[(((i*nstates)+x)*vector_size)+v];
+                                            lh_ambiguous += V_ev[(((x*nstates)+i)*vector_size)+v] / w_ev[x*vector_size+v];
                                     partial_lh[(i*vector_size)+v] = lh_ambiguous;
                                 }
                             }
@@ -323,7 +325,7 @@ void PhyloTree::computeTipPartialLikelihood() {
                                     lh_ambiguous = 0.0;
                                     for (int x = 0; x < 11; x++)
                                         if (ambi_aa[cstate] & (1 << x))
-                                            lh_ambiguous += inv_evec[(((i*nstates)+x)*vector_size)+v];
+                                            lh_ambiguous += V_ev[(((x*nstates)+i)*vector_size)+v] / w_ev[x*vector_size+v];
                                     partial_lh[(i*vector_size)+v] = lh_ambiguous;
                                 }
                             }
