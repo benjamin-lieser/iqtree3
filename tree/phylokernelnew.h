@@ -1338,6 +1338,30 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
     size_t tip_mem_size = max_orig_nptn * nstates * ndraws;
     size_t scale_size = SAFE_NUMERIC ? (ptn_upper-ptn_lower) * ncat_mix : (ptn_upper-ptn_lower);
 
+    // All-gap subtrees (site-specific models). If the subtree below one child is all gaps/unknown at a
+    // pattern, its partial likelihood is U^-1 1 and U e^{Lt} U^-1 1 = P(t) 1 = 1, so the parent's
+    // eigen-space partial likelihood U^-1 ((U e^{Lt} L) .* (U e^{Rt} R)) is just the other child's
+    // e^{Rt} R: no eigenvectors are needed (they dominate the memory traffic of this kernel). Per pattern,
+    // a byte flags that the subtree of a partial likelihood is all-gap; it is kept in the second half of
+    // the partial's scale_num block, unused with normal numerics and ncat_mix >= 2, so it moves with the
+    // partial likelihood. Gap flags of tips come from the alignment.
+    // With importance-weighted posterior draws the tip vector of sequence 0 carries the draw weights
+    // (computeTipPartialLikelihood), so a subtree containing it is never treated as all-gap.
+    const bool gap_skip = SITE_MODEL && !SAFE_NUMERIC && ncat_mix >= 2;
+    const bool weighted_tip0 = SITE_MODEL && ndraws > 1 && aln->site_model_weighted;
+    UBYTE *gap_dad = gap_skip ? dad_branch->scale_num + nptn : nullptr;
+    auto subtreeAllGap = [&](PhyloNeighbor *child, const char *stateRow, size_t p) -> bool {
+        if (p >= orig_nptn)
+            return false;
+        if (child->node->isLeaf()) {
+            if (weighted_tip0 && child->node->id == 0)
+                return false;
+            int state = (stateRow != nullptr) ? stateRow[p] : (aln->at(p))[child->node->id];
+            return state == aln->STATE_UNKNOWN;
+        }
+        return child->scale_num[nptn + p] != 0;
+    };
+
 	double *evec = model->getEigenvectors();
 	double *inv_evec = model->getInverseEigenvectors();
 	ASSERT(inv_evec && evec);
@@ -1412,6 +1436,9 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
 
     if (node->degree() > 3) {
         /*--------------------- multifurcating node ------------------*/
+
+        if (gap_dad)
+            memset(gap_dad + ptn_lower, 0, (ptn_upper - ptn_lower) * sizeof(UBYTE));
 
         // now for-loop computing partial_lh over all site-patterns
         VectorClass *partial_lh_all = (VectorClass*) &buffer_partial_lh_ptr[thread_buf_size * packet_id];
@@ -1656,6 +1683,20 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
         for (size_t ptn = ptn_lower; ptn < ptn_upper; ptn+=VectorClass::size()) {
             VectorClass *partial_lh = (VectorClass*)(dad_branch->partial_lh + (ptn*block));
 
+            // gap flags (see gap_skip)
+            bool fast = false;
+            bool right_gap[VectorClass::size()];
+            if (gap_skip) {
+                fast = true;
+                for (size_t v = 0; v < VectorClass::size(); v++) {
+                    bool lgap = subtreeAllGap(left, leftStateRow, ptn+v);
+                    bool rgap = subtreeAllGap(right, rightStateRow, ptn+v);
+                    gap_dad[ptn+v] = lgap && rgap;
+                    right_gap[v] = rgap;
+                    fast = fast && (lgap || rgap);
+                }
+            }
+
             if (SITE_MODEL) {
                 VectorClass* expleft = (VectorClass*) vec_left;
                 VectorClass* expright = (VectorClass*) vec_right;
@@ -1670,6 +1711,16 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
                         expright[i] = exp(eval_ptr[c*eval_step+i]*len_right[c]) * vright[c*eval_step+i];
 
                     }
+                    if (fast) {
+                        // one child subtree is all-gap in every lane: the partial likelihood is the other
+                        // child's vector propagated over its branch
+                        for (size_t v = 0; v < VectorClass::size(); v++) {
+                            const double *src = (const double*)(right_gap[v] ? expleft : expright) + v;
+                            double *dst = (double*)partial_lh + v;
+                            for (size_t i = 0; i < nstates; i++)
+                                dst[i*VectorClass::size()] = src[i*VectorClass::size()];
+                        }
+                    } else {
                     // compute real partial likelihood vector
                     for (size_t x = 0; x < nstates; x++) {
                         VectorClass *this_evec = evec_ptr + c*evec_step + x*nstates;
@@ -1685,6 +1736,7 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
 #else
                     productVecMat<VectorClass, VectorClass, FMA> (partial_lh_tmp, inv_evec_ptr + c*evec_step, partial_lh, nstates);
 #endif
+                    } // if fast
                     partial_lh += nstates;
                 } // FOR category
             } else {
@@ -1775,6 +1827,20 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
             VectorClass *partial_lh_right = (VectorClass*)(right->partial_lh + (ptn*block));
             VectorClass lh_max = 0.0;
 
+            // gap flags (see gap_skip)
+            bool fast = false;
+            bool right_gap[VectorClass::size()];
+            if (gap_skip) {
+                fast = true;
+                for (size_t v = 0; v < VectorClass::size(); v++) {
+                    bool lgap = subtreeAllGap(left, leftStateRow, ptn+v);
+                    bool rgap = subtreeAllGap(right, nullptr, ptn+v);
+                    gap_dad[ptn+v] = lgap && rgap;
+                    right_gap[v] = rgap;
+                    fast = fast && (lgap || rgap);
+                }
+            }
+
             if (SITE_MODEL) {
                 VectorClass *expleft = (VectorClass*)vec_left;
                 VectorClass *expright = expleft+nstates;
@@ -1787,6 +1853,18 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
                         expleft[i] = exp(eval_ptr[c*eval_step+i]*len_left[c]) * vleft[c*eval_step+i];
                         expright[i] = exp(eval_ptr[c*eval_step+i]*len_right[c]) * partial_lh_right[i];
                     }
+                    if (fast) {
+                        // one child subtree is all-gap in every lane: the partial likelihood is the other
+                        // child's vector propagated over its branch
+                        for (size_t v = 0; v < VectorClass::size(); v++) {
+                            const double *src = (const double*)(right_gap[v] ? expleft : expright) + v;
+                            double *dst = (double*)partial_lh + v;
+                            for (size_t i = 0; i < nstates; i++)
+                                dst[i*VectorClass::size()] = src[i*VectorClass::size()];
+                        }
+                        for (size_t i = 0; i < nstates; i++)
+                            lh_max = max(lh_max, abs(partial_lh[i]));
+                    } else {
                     // compute real partial likelihood vector
                     for (size_t x = 0; x < nstates; x++) {
                         VectorClass *this_evec = evec_ptr + c*evec_step + x*nstates;
@@ -1802,6 +1880,7 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
 #else
                     productVecMat<VectorClass, VectorClass, FMA> (partial_lh_tmp, inv_evec_ptr + c*evec_step, partial_lh, lh_max, nstates);
 #endif
+                    } // if fast
                     // check if one should scale partial likelihoods
                     if (SAFE_NUMERIC) {
                         auto underflown = ((lh_max < SCALING_THRESHOLD) & (VectorClass().load_a(&ptn_invar[ptn]) == 0.0));
@@ -1939,6 +2018,21 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
 
             double *eleft_ptr = eleft;
             double *eright_ptr = eright;
+
+            // gap flags (see gap_skip)
+            bool fast = false;
+            bool right_gap[VectorClass::size()];
+            if (gap_skip) {
+                fast = true;
+                for (size_t v = 0; v < VectorClass::size(); v++) {
+                    bool lgap = subtreeAllGap(left, nullptr, ptn+v);
+                    bool rgap = subtreeAllGap(right, nullptr, ptn+v);
+                    gap_dad[ptn+v] = lgap && rgap;
+                    right_gap[v] = rgap;
+                    fast = fast && (lgap || rgap);
+                }
+            }
+
             VectorClass *expleft, *expright, *eval_ptr, *evec_ptr, *inv_evec_ptr;
             if (SITE_MODEL) {
                 expleft = partial_lh_tmp + nstates;
@@ -1961,6 +2055,18 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
                         expleft[i] = exp(eval_ptr[c*eval_step+i]*len_left[c]) * partial_lh_left[i];
                         expright[i] = exp(eval_ptr[c*eval_step+i]*len_right[c]) * partial_lh_right[i];
                     }
+                    if (fast) {
+                        // one child subtree is all-gap in every lane: the partial likelihood is the other
+                        // child's vector propagated over its branch
+                        for (size_t v = 0; v < VectorClass::size(); v++) {
+                            const double *src = (const double*)(right_gap[v] ? expleft : expright) + v;
+                            double *dst = (double*)partial_lh + v;
+                            for (size_t i = 0; i < nstates; i++)
+                                dst[i*VectorClass::size()] = src[i*VectorClass::size()];
+                        }
+                        for (size_t i = 0; i < nstates; i++)
+                            lh_max = max(lh_max, abs(partial_lh[i]));
+                    } else {
                     for (size_t x = 0; x < nstates; x++) {
                         VectorClass *this_evec = evec_ptr + c*evec_step + x*nstates;
 #ifdef KERNEL_FIX_STATES
@@ -1974,6 +2080,7 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
 #else
                     productVecMat<VectorClass, VectorClass, FMA> (partial_lh_tmp, inv_evec_ptr + c*evec_step, partial_lh, lh_max, nstates);
 #endif
+                    } // if fast
                 } else {
                     // normal model
                     double *inv_evec_ptr = inv_evec + mix_addr_malign[c];
