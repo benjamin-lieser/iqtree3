@@ -1753,66 +1753,10 @@ string IQTree::perturbStableSplits(double suppValue) {
     return getTreeString();
 }
 
-static double branchLengthSafe(const Branch& b) {
-    Node* u = b.first;
-    Node* v = b.second;
-    double L = 0.0;
-
-    if (Neighbor* n = u->findNeighbor(v)) {
-        L = n->length;
-    } else if (Neighbor* m = v->findNeighbor(u)) {
-        L = m->length;
+string IQTree::doRandomNNIs(bool storeTabu, bool weighted) {
+    if (weighted && Params::getInstance().weightedPerturbation) {
+        return doWeightedNNIs(storeTabu);
     }
-
-    if (!(L >= 0.0) || std::isnan(L)) {
-        L = 0.0;
-    }
-
-    return L;
-}
-
-static std::vector<double> computeRankOverE(const std::vector<Branch>& branches,
-                                            const std::vector<double>& lengths) {
-    const size_t E = branches.size();
-
-    std::vector<size_t> idx(E);
-    std::iota(idx.begin(), idx.end(), 0);
-
-    std::sort(idx.begin(), idx.end(),
-              [&](size_t i, size_t j) {
-                  return lengths[i] < lengths[j];
-              });
-
-    std::vector<double> rOverE(E, 0.0);
-
-    for (size_t r = 0; r < E; ++r) {
-        rOverE[idx[r]] = static_cast<double>(r + 1) / static_cast<double>(E); // 1..E → (0,1]
-    }
-
-    return rOverE;
-}
-
-static int sampleIndexByWeights(const std::vector<double>& w) {
-    double sumW = 0.0;
-    for (double x : w) {
-        sumW += x;
-    }
-    if (!(sumW > 0.0)) {
-        return random_int((int)w.size()); // uniform fallback
-    }
-    const double u = random_double() * sumW;
-    double acc = 0.0;
-
-    for (size_t i = 0; i < w.size(); ++i) {
-        acc += w[i];
-        if (u <= acc) {
-            return (int)i;
-        }
-    }
-    return (int)w.size() - 1;
-}
-
-string IQTree::doRandomNNIs(bool storeTabu) {
     int cntNNI = 0;
     int numRandomNNI;
     Branches nniBranches;
@@ -1843,48 +1787,7 @@ string IQTree::doRandomNNIs(bool storeTabu) {
             vectorNNIBranches.push_back(it->second);
         }
         
-        int pickedIndex = -1;
-        if (!Params::getInstance().weightedPerturbation || vectorNNIBranches.size() == 1) {
-            // default: uniform
-            pickedIndex = random_int(static_cast<int>(vectorNNIBranches.size()));
-        } else {
-            // weighted: w_i = (beta*Lmed + rank_i/E)^(-alpha)
-            const double alpha = 64.0;
-            const double beta  = 0.5;
-            constexpr double eps = 1e-12;
-
-            std::vector<double> lengths;
-            lengths.reserve(vectorNNIBranches.size());
-
-            for (const auto& br : vectorNNIBranches) {
-                lengths.push_back(branchLengthSafe(br));
-            }
-
-            double Lmed = 0.0;
-            if (!lengths.empty()) {
-                std::vector<double> sorted = lengths;
-                std::sort(sorted.begin(), sorted.end());
-
-                const size_t E = sorted.size();
-                if (E % 2 == 0) {
-                    Lmed = 0.5 * (sorted[E / 2 - 1] + sorted[E / 2]);
-                } else {
-                    Lmed = sorted[E / 2];
-                }
-            }
-
-            std::vector<double> rOverE = computeRankOverE(vectorNNIBranches, lengths);
-
-            const double shift = std::max(beta * Lmed, eps);
-            std::vector<double> w(rOverE.size());
-
-            for (size_t i = 0; i < rOverE.size(); ++i) {
-                const double base = shift + rOverE[i];
-                w[i] = std::pow(base, -alpha);
-            }
-
-            pickedIndex = sampleIndexByWeights(w);
-        }
+        int pickedIndex = random_int(static_cast<int>(vectorNNIBranches.size()));
 
         NNIMove randNNI = getRandomNNI(vectorNNIBranches[pickedIndex]);
         
@@ -1914,6 +1817,163 @@ string IQTree::doRandomNNIs(bool storeTabu) {
         pllReadNewick(getTreeString());
     }
 
+    clearAllPartialLH();
+    resetCurScore();
+    return getTreeString();
+}
+
+namespace {
+
+/**
+ * An inner branch named by its two Neighbor objects. An NNI moves Neighbor
+ * objects between nodes but never replaces them, so the pair keeps naming the
+ * same branch -- and, for every branch but the flipped one, the same split --
+ * while the tree is perturbed. The current endpoints are read off the pair.
+ */
+struct WPBranch {
+    Neighbor *ab = nullptr;     // in a's list, points to b
+    Neighbor *ba = nullptr;     // in b's list, points to a
+    double len = 0.0;
+    double logw = 0.0;          // log selection weight, log q
+    double q = 0.0;             // hyper weight 1 / (1 + nsite * len)
+    bool used = false;
+
+    Node *a() const { return ba->node; }
+    Node *b() const { return ab->node; }
+    bool valid() const {
+        return a()->isNeighbor(b()) && b()->isNeighbor(a())
+            && a()->findNeighbor(b()) == ab && b()->findNeighbor(a()) == ba;
+    }
+};
+
+double wpLogSumExp(const vector<double> &v) {
+    double m = -DBL_MAX;
+    for (double x : v) m = max(m, x);
+    if (m == -DBL_MAX) return -DBL_MAX;
+    double s = 0.0;
+    for (double x : v) if (x != -DBL_MAX) s += exp(x - m);
+    return m + log(s);
+}
+
+/** draw an index of `br` not yet used, with probability proportional to exp(logw) */
+int wpSample(const vector<WPBranch> &br) {
+    vector<int> idx;
+    vector<double> lw;
+    for (int i = 0; i < (int)br.size(); i++) {
+        if (br[i].used) continue;
+        idx.push_back(i);
+        lw.push_back(br[i].logw);
+    }
+    if (idx.empty()) return -1;
+    double lse = wpLogSumExp(lw);
+    vector<double> p(idx.size());
+    double total = 0.0;
+    for (size_t i = 0; i < idx.size(); i++) {
+        p[i] = (lse == -DBL_MAX) ? 1.0 / idx.size()
+               : (lw[i] == -DBL_MAX ? 0.0 : exp(lw[i] - lse));
+        total += p[i];
+    }
+    double u = random_double() * total, acc = 0.0;
+    for (size_t i = 0; i < idx.size(); i++) {
+        acc += p[i];
+        if (u < acc) return idx[i];
+    }
+    return idx.back();
+}
+
+} // namespace
+
+string IQTree::doWeightedNNIs(bool storeTabu) {
+    int numRandomNNI;
+    if (storeTabu) {
+        Branches stableBranches;
+        getStableBranches(candidateTrees.getCandSplits(), Params::getInstance().stableSplitThreshold, stableBranches);
+        numRandomNNI = leafNum - 3 - stableBranches.size();
+    } else {
+        numRandomNNI = floor((leafNum - 3) * Params::getInstance().initPS);
+        if (leafNum >= 4 && numRandomNNI == 0)
+            numRandomNNI = 1;
+    }
+
+    initTabuSplits.clear();
+
+    double t_start = getRealTime();
+    Branches nniBranches, nonNNIBranches;
+    getNNIBranches(initTabuSplits, candidateTrees.getCandSplits(), nonNNIBranches, nniBranches);
+    vector<WPBranch> br;
+    br.reserve(nniBranches.size());
+    for (auto &it : nniBranches) {
+        WPBranch b;
+        b.ab = it.second.first->findNeighbor(it.second.second);
+        b.ba = it.second.second->findNeighbor(it.second.first);
+        b.len = b.ab->length;
+        if (!(b.len >= 0.0) || std::isnan(b.len))
+            b.len = 0.0;
+        br.push_back(b);
+    }
+    const int E = br.size();
+    if (E == 0) {
+        resetCurScore();
+        return getTreeString();
+    }
+
+    // hyper weight: over 2175 branches of 12 LG+G4 ML trees, logit(1 - aBayes) = 0.15 -
+    // 1.02 ln(nsite L), i.e. odds(split wrong) ~ 1 / (expected substitutions on the branch)
+    const double nsite = getAlnNSite();
+    for (auto &b : br) {
+        b.q = 1.0 / (1.0 + nsite * b.len);
+        b.logw = log(b.q);
+    }
+    double expected = 0.0;
+    for (auto &b : br) expected += b.q;
+    wp_stats.weight_time += getRealTime() - t_start;
+
+    // a random NNI on branch b, if it still joins the two nodes it was drawn with
+    auto flip = [&](WPBranch &b) {
+        if (!b.valid())
+            return false;
+        Branch branch(b.a(), b.b());
+        NNIMove nni = getRandomNNI(branch);
+        b.used = true;
+        if (!constraintTree.isCompatible(nni))
+            return false;
+        doNNI(nni);
+        if (storeTabu) {
+            Split *sp = getSplit(nni.node1, nni.node2);
+            Split *tabuSplit = new Split(*sp);
+            if (tabuSplit->shouldInvert())
+                tabuSplit->invert();
+            initTabuSplits.insertSplit(tabuSplit, 1);
+        }
+        return true;
+    };
+
+    int cntNNI = 0;
+    for (int step = 0; step < numRandomNNI; step++) {
+        int i = wpSample(br);
+        if (i < 0)
+            break;
+        if (flip(br[i]))
+            cntNNI++;
+    }
+
+    wp_stats.perturbations++;
+    wp_stats.nnis += cntNNI;
+    wp_stats.expected += expected;
+    if (verbose_mode >= VB_MED)
+        cout << "WP: " << cntNNI << " NNIs on "
+             << count_if(br.begin(), br.end(), [](const WPBranch &b) { return b.used; })
+             << " distinct of " << E << " branches, sum q = " << expected
+             << ", weights " << getRealTime() - t_start << "s" << endl;
+
+    setAlignment(aln);
+    setRootNode(params->root);
+    if (isSuperTree()) {
+        ((PhyloSuperTree*) this)->mapTrees();
+    }
+    if (params->pll) {
+        pllReadNewick(getTreeString());
+    }
     clearAllPartialLH();
     resetCurScore();
     return getTreeString();
@@ -2708,6 +2768,14 @@ double IQTree::doTreeSearch() {
     cout << "TREE SEARCH COMPLETED AFTER " << stop_rule.getCurIt() << " ITERATIONS"
     << " / Time: " << convert_time(getRealTime() - params->start_real_time) << endl << endl;
 
+    if (wp_stats.perturbations > 0) {
+        cout << "WP SUMMARY: perturbations " << wp_stats.perturbations
+             << " / mean NNIs " << double(wp_stats.nnis) / wp_stats.perturbations
+             << " / mean sum q " << wp_stats.expected / wp_stats.perturbations
+             << " / weighting time " << wp_stats.weight_time << " s";
+        cout << endl << endl;
+    }
+
     return candidateTrees.getBestScore();
 
 }
@@ -3188,7 +3256,10 @@ double IQTree::doTreePerturbation() {
             } else if (Params::getInstance().adaptPertubation) {
                 perturbStableSplits(Params::getInstance().stableSplitThreshold);
             } else {
-                doRandomNNIs(Params::getInstance().tabu);
+                // Weighted only here: randomising duplicate parsimony trees in
+                // initCandidateTreeSet stays uniform, or the weighted picks keep
+                // flipping the same short branch and the start trees stay duplicates.
+                doRandomNNIs(Params::getInstance().tabu, true);
             }
         } else {
             // Using the IQPNNI algorithm (best tree is selected)

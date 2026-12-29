@@ -766,7 +766,9 @@ public:
 	double initPS;
 
     /**
-     * a switch to apply bias towards shorter branches during radom perturbation
+     * weighted perturbation (--weighted-perturbation): the search-phase perturbation draws its
+     * -pers NNI branches with probability proportional to the hyper weight 1 / (1 + nsite L),
+     * favouring short branches. See IQTree::doWeightedNNIs.
      */
     bool weightedPerturbation;
     

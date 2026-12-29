@@ -248,9 +248,27 @@ public:
 
     /**
      *         Perform a series of random NNI moves
+     *         @param weighted search phase: use the weighted perturbation if --weighted-perturbation is set
      *         @return the perturbed newick string
      */
-    string doRandomNNIs(bool storeTabu = false);
+    string doRandomNNIs(bool storeTabu = false, bool weighted = false);
+
+    /**
+     *  Weighted perturbation (--weighted-perturbation): floor(pers (n-3)) random NNIs
+     *  on distinct inner branches drawn with probability proportional to the hyper weight
+     *  q_b = 1 / (1 + nsite * L_b).
+     *  @return the perturbed newick string
+     */
+    string doWeightedNNIs(bool storeTabu);
+
+    /** running totals of the weighted perturbation, printed after the search */
+    struct WPStats {
+        long perturbations = 0;
+        long nnis = 0;
+        double expected = 0.0;      // sum over perturbations of sum_b q_b
+        double weight_time = 0.0;   // wall time spent computing branch weights
+    } wp_stats;
+
 
     /**
      *  Do a random NNI on splits that are shared among all the candidate trees.
