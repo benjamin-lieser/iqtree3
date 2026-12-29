@@ -2843,6 +2843,7 @@ void parseArg(int argc, char *argv[], Params &params) {
 				if (cnt >= argc)
 					throw "Use -pers <perturbation_strength>";
 				params.initPS = convert_double(argv[cnt]);
+				params.persGiven = true;
 				continue;
 			}
 			if (strcmp(argv[cnt], "-n") == 0) {
@@ -4619,7 +4620,17 @@ void parseArg(int argc, char *argv[], Params &params) {
             }
 
             if (strcmp(argv[cnt], "--weighted-perturbation") == 0 || strcmp(argv[cnt], "-weighted-perturbation") == 0) {
+                // optional value true|false|on|off|1|0, the bare flag means true (the default)
                 params.weightedPerturbation = true;
+                if (cnt + 1 < argc) {
+                    string val = argv[cnt + 1];
+                    if (val == "false" || val == "off" || val == "0") {
+                        params.weightedPerturbation = false;
+                        cnt++;
+                    } else if (val == "true" || val == "on" || val == "1") {
+                        cnt++;
+                    }
+                }
                 continue;
             }
 
@@ -5849,7 +5860,10 @@ void usage_iqtree(char* argv[], bool full_command) {
     << "  -n NUM               Fix number of iterations to stop (default: OFF)" << endl
     << "  --nstop NUM          Number of unsuccessful iterations to stop (default: 100)" << endl
     << "  --perturb NUM        Perturbation strength for randomized NNI (default: 0.5)" << endl
-    << "  --weighted-perturbation  Perturb short branches preferentially (default: OFF)" << endl
+    << "  --weighted-perturbation true|false  If the initial parsimony trees agree (mean" << endl
+    << "                       RF < 0.12), perturb short branches preferentially with" << endl
+    << "                       strength 0.2, else as --perturb (default: true; off" << endl
+    << "                       if --perturb is given)" << endl
     << "  --radius NUM         Radius for parsimony SPR search (default: 6)" << endl
     << "  --allnni             Perform more thorough NNI search (default: OFF)" << endl
     << "  -g FILE              (Multifurcating) topological constraint tree file" << endl
@@ -7362,7 +7376,8 @@ void Params::setDefault() {
     new_heuristic = true;
     iteration_multiple = 1;
     initPS = 0.5;
-    weightedPerturbation = false;
+    weightedPerturbation = true;
+    persGiven = false;
 #ifdef USING_PLL
     pll = true;
 #else

@@ -32,6 +32,7 @@
 //#include "phylotreemixlen.h"
 //#include "model/modelfactorymixlen.h"
 #include <numeric>
+#include <unordered_set>
 #include "utils/tools.h"
 #include "utils/MPIHelper.h"
 #include "utils/pllnni.h"
@@ -787,6 +788,87 @@ int IQTree::addTreeToCandidateSet(string treeString, double score, bool updateSt
     return pos;
 }
 
+/**
+ * Mean normalised Robinson-Foulds distance over all pairs of `trees`, RF / (2(n-3)) on the
+ * non-trivial splits: Pythia's "Avg RF distance (parsimony)" (raxml-ng --pythia).
+ */
+static double meanNormalisedRF(const StrVector &trees, Alignment *aln, bool byName) {
+    int n = aln->getNSeq();
+    vector<string> taxname(aln->getSeqNames().begin(), aln->getSeqNames().end());
+    if (trees.size() < 2 || n < 4)
+        return 0.0;
+    vector<unordered_set<string> > splits(trees.size());
+    for (size_t t = 0; t < trees.size(); t++) {
+        // IQ-TREE's tree strings (getTreeString) name the leaves by their taxon ID, PLL's by name
+        stringstream str(trees[t]);
+        MTree tree;
+        bool is_rooted = false;
+        tree.readTree(str, is_rooted);
+        if (byName)
+            tree.assignIDs(taxname);
+        else
+            tree.assignLeafID();
+        SplitGraph sg;
+        tree.convertSplits(sg);
+        for (Split *sp : sg) {
+            int k = sp->countTaxa();
+            if (k <= 1 || k >= n - 1)
+                continue;
+            splits[t].insert(string((const char*)sp->data(), sp->size() * sizeof(UINT)));
+        }
+    }
+    double sum = 0.0;
+    size_t npairs = 0;
+    for (size_t i = 0; i < trees.size(); i++)
+        for (size_t j = i + 1; j < trees.size(); j++) {
+            size_t shared = 0;
+            for (const string &sp : splits[i])
+                shared += splits[j].count(sp);
+            sum += double(splits[i].size() + splits[j].size() - 2 * shared) / (2.0 * (n - 3));
+            npairs++;
+        }
+    return sum / npairs;
+}
+
+/** weighted perturbation: mean normalised RF distance of IQ-TREE's parsimony start trees below
+    which the alignment counts as easy, and the perturbation strength used then. Calibrated on the
+    75 CV test alignments: every alignment where a perturbation weaker than the default got trapped
+    (> 5 lnL below the best tree) has RF >= 0.131 (corresponds to Pythia's RAxML-NG parsimony RF
+    0.30, r = 0.97 between the two). */
+static const double WP_RF_THRESHOLD = 0.12;
+static const double WP_EASY_PERS = 0.2;
+
+/** weighted perturbation: pick the perturbation of this tree's search from the parsimony trees'
+    RF distance. Stored in wp_rf_choice (per tree: partitions of -S search in parallel) and in the
+    checkpoint, so a run resumed after the candidate set keeps it. With MPI every process
+    decides on its own parsimony trees. */
+string IQTree::applyWPRFRule(const StrVector &parsTrees, bool byName) {
+    wp_rf_choice = 2;
+    stringstream msg;
+    if (rooted || parsTrees.size() < 2) {
+        msg << "Weighted perturbation needs >= 2 unrooted parsimony start trees: uniform perturbation, -pers "
+            << params->initPS;
+    } else {
+        double t0 = getRealTime();
+        double rf = meanNormalisedRF(parsTrees, aln, byName);
+        if (rf < WP_RF_THRESHOLD)
+            wp_rf_choice = 1;
+        msg << "Weighted perturbation: mean normalised RF distance of " << parsTrees.size() << " parsimony trees = "
+            << rf << " (" << getRealTime() - t0 << " s) " << (wp_rf_choice == 1 ? "<" : ">=") << " " << WP_RF_THRESHOLD
+            << " -> ";
+        if (wp_rf_choice == 1)
+            msg << "weighted (hyper), -pers " << WP_EASY_PERS;
+        else
+            msg << "uniform, -pers " << params->initPS;
+    }
+    getCheckpoint()->put("wpRFChoice", wp_rf_choice);
+    return msg.str();
+}
+
+bool IQTree::wpWeighted() const {
+    return wp_rf_choice == 1;
+}
+
 void IQTree::initCandidateTreeSet(int nParTrees, int nNNITrees) {
 
     if (nParTrees > 0) {
@@ -829,6 +911,37 @@ void IQTree::initCandidateTreeSet(int nParTrees, int nNNITrees) {
 #endif
 
     int init_size = candidateTrees.size();
+    // weighted perturbation: decided from the parsimony trees generated here
+    bool rf_rule = params->weightedPerturbation && !params->persGiven &&
+        (params->start_tree == STT_PARSIMONY || params->start_tree == STT_PLL_PARSIMONY);
+    StrVector rfParsTrees;
+    string rf_msg;
+    if (params->weightedPerturbation && params->persGiven && nParTrees > 0)
+        rf_msg = "Weighted perturbation off: -pers " + convertDoubleToString(params->initPS) + " given";
+    // Decide before the loop below, so that duplicates among the parsimony trees are randomised
+    // with the strength of the chosen perturbation (as with -pers).
+#ifdef _OPENMP
+    if (rf_rule && params->start_tree == STT_PARSIMONY) {
+        rf_msg = applyWPRFRule(pars_trees, false);
+        rf_rule = false;
+    }
+#endif
+    if (rf_rule && params->start_tree == STT_PLL_PARSIMONY) {
+        // PLL trees (the default) are made one by one in the loop: make them here once more with
+        // the same per-tree seeds (PLL's own generator; IQ-TREE's random stream is not touched)
+        StrVector pll_trees;
+        for (int treeNr = 1; treeNr <= nParTrees; treeNr++) {
+            pllInst->randomNumberSeed = Params::getInstance().ran_seed + processID * nParTrees + treeNr;
+            pllComputeRandomizedStepwiseAdditionParsimonyTree(pllInst, pllPartitions, params->sprDist);
+            resetBranches(pllInst);
+            pllTreeToNewick(pllInst->tree_string, pllInst, pllPartitions,
+                    pllInst->start->back, PLL_FALSE, PLL_TRUE, PLL_FALSE,
+                    PLL_FALSE, PLL_FALSE, PLL_SUMMARIZE_LH, PLL_FALSE, PLL_FALSE);
+            pll_trees.push_back(string(pllInst->tree_string));
+        }
+        rf_msg = applyWPRFRule(pll_trees, true);
+        rf_rule = false;
+    }
 
 //    unsigned long curNumTrees = candidateTrees.size();
     for (int treeNr = 1; treeNr <= nParTrees; treeNr++) {
@@ -867,6 +980,8 @@ void IQTree::initCandidateTreeSet(int nParTrees, int nNNITrees) {
             //Use the tree we've already got!
         }
         curParsTree = getTreeString();
+        if (rf_rule)
+            rfParsTrees.push_back(curParsTree);
 
         int pos = addTreeToCandidateSet(curParsTree, -DBL_MAX, false, MPIHelper::getInstance().getProcessID());
         // if a duplicated tree is generated, then randomize the tree
@@ -888,6 +1003,10 @@ void IQTree::initCandidateTreeSet(int nParTrees, int nNNITrees) {
     if (nParTrees > 0) {
         cout << getRealTime() - startTime << " second" << endl;
     }
+    if (rf_rule)
+        rf_msg = applyWPRFRule(rfParsTrees, false);
+    if (!rf_msg.empty())
+        cout << rf_msg << endl;
 
     /****************************************************************************************
                           Compute logl of all initial trees
@@ -1754,7 +1873,7 @@ string IQTree::perturbStableSplits(double suppValue) {
 }
 
 string IQTree::doRandomNNIs(bool storeTabu, bool weighted) {
-    if (weighted && Params::getInstance().weightedPerturbation) {
+    if (weighted && wpWeighted()) {
         return doWeightedNNIs(storeTabu);
     }
     int cntNNI = 0;
@@ -1767,7 +1886,7 @@ string IQTree::doRandomNNIs(bool storeTabu, bool weighted) {
         int numNonStableBranches = leafNum - 3 - stableBranches.size();
         numRandomNNI = numNonStableBranches;
     } else {
-        numRandomNNI = floor((leafNum - 3) * Params::getInstance().initPS);
+        numRandomNNI = floor((leafNum - 3) * (wp_rf_choice == 1 ? WP_EASY_PERS : Params::getInstance().initPS));
         if (leafNum >= 4 && numRandomNNI == 0) {
             numRandomNNI = 1;
         }
@@ -1890,7 +2009,7 @@ string IQTree::doWeightedNNIs(bool storeTabu) {
         getStableBranches(candidateTrees.getCandSplits(), Params::getInstance().stableSplitThreshold, stableBranches);
         numRandomNNI = leafNum - 3 - stableBranches.size();
     } else {
-        numRandomNNI = floor((leafNum - 3) * Params::getInstance().initPS);
+        numRandomNNI = floor((leafNum - 3) * WP_EASY_PERS);
         if (leafNum >= 4 && numRandomNNI == 0)
             numRandomNNI = 1;
     }
@@ -2541,6 +2660,8 @@ double IQTree::doTreeSearch() {
         getCheckpoint()->dump();
     } else {
         cout << "CHECKPOINT: Candidate tree set restored, best LogL: " << candidateTrees.getBestScore() << endl;
+        if (params->weightedPerturbation && !params->persGiven && getCheckpoint()->get("wpRFChoice", wp_rf_choice))
+            cout << "CHECKPOINT: " << (wp_rf_choice == 1 ? "weighted" : "uniform") << " perturbation restored" << endl;
     }
     ASSERT(candidateTrees.size() != 0);
     cout << "Finish initializing candidate tree set (" << candidateTrees.size() << ")" << endl;

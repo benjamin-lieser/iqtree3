@@ -248,13 +248,13 @@ public:
 
     /**
      *         Perform a series of random NNI moves
-     *         @param weighted search phase: use the weighted perturbation if --weighted-perturbation is set
+     *         @param weighted search phase: use the weighted perturbation if applyWPRFRule chose it
      *         @return the perturbed newick string
      */
     string doRandomNNIs(bool storeTabu = false, bool weighted = false);
 
     /**
-     *  Weighted perturbation (--weighted-perturbation): floor(pers (n-3)) random NNIs
+     *  Weighted perturbation (easy alignments, see applyWPRFRule): floor(0.2 (n-3)) random NNIs
      *  on distinct inner branches drawn with probability proportional to the hyper weight
      *  q_b = 1 / (1 + nsite * L_b).
      *  @return the perturbed newick string
@@ -269,6 +269,13 @@ public:
         double weight_time = 0.0;   // wall time spent computing branch weights
     } wp_stats;
 
+    /** weighted perturbation decision of this tree (applyWPRFRule): 0 = none / turned off (uniform,
+        -pers), 1 = easy (weighted, strength 0.2; duplicate start trees randomised with 0.2 uniform
+        NNIs), 2 = hard (uniform, -pers) */
+    int wp_rf_choice = 0;
+
+    /** does the search-phase perturbation use the weighted perturbation (wp_rf_choice == 1) */
+    bool wpWeighted() const;
 
     /**
      *  Do a random NNI on splits that are shared among all the candidate trees.
@@ -734,6 +741,10 @@ public:
      *  @param nNNITrees number of NNI locally optimal trees to generate
      */
     void initCandidateTreeSet(int nParTrees, int nNNITrees);
+
+    /** weighted perturbation: choose the perturbation from the RF distance of the parsimony trees
+        (byName: leaves named by taxon name as in PLL's trees, else by taxon ID), @return the log line */
+    string applyWPRFRule(const StrVector &parsTrees, bool byName);
 
     /**
      * Generate the initial tree (usually used for model parameter estimation)

@@ -766,12 +766,17 @@ public:
 	double initPS;
 
     /**
-     * weighted perturbation (--weighted-perturbation): the search-phase perturbation draws its
-     * -pers NNI branches with probability proportional to the hyper weight 1 / (1 + nsite L),
-     * favouring short branches. See IQTree::doWeightedNNIs.
+     * weighted perturbation (default on; --weighted-perturbation false or an explicit -pers turns
+     * it off): if the initial parsimony trees agree (mean normalised RF distance < 0.12), perturb
+     * with the hyper branch weighting at strength 0.2, otherwise with the uniform perturbation at
+     * -pers. See IQTree::applyWPRFRule and IQTree::doWeightedNNIs.
      */
     bool weightedPerturbation;
-    
+
+    /** -pers / --perturb given on the command line: the user's strength wins, no weighted perturbation */
+    bool persGiven;
+
+
 	/**
 	 *  logl epsilon for model parameter optimization
 	 */
