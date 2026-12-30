@@ -42,6 +42,14 @@ public:
 	virtual int getNSiteDraws() { return num_draws; }
 
 	/**
+	 * @return bytes of eigen decomposition the kernel reads per pattern: eigenvalues, eigenvectors and
+	 * inverse eigenvectors of every posterior draw
+	 */
+	virtual size_t getPatternEigenBytes() {
+		return (size_t)num_draws * (num_states + 2 * num_states * num_states) * sizeof(double);
+	}
+
+	/**
 	 * number of models per pattern. With num_draws > 1 the models of a block of vector_size patterns are
 	 * stored draw by draw: model (ptn - ptn % vector_size) * num_draws + draw * vector_size + ptn % vector_size
 	 */

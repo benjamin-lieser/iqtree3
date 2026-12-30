@@ -2071,6 +2071,17 @@ public:
 
     virtual void setNumThreads(int num_threads);
 
+    /**
+     * set num_packets from num_threads and --lh-packet-size (see Params::lh_packet_size); called by
+     * setNumThreads and again once the model is known, before the packet buffers are allocated
+     */
+    void updateLikelihoodPackets();
+
+    /**
+     * @return number of patterns per likelihood packet for --lh-packet-size AUTO, 0 to keep the default
+     */
+    size_t getAutoPacketSize();
+
 #if defined(BINARY32) || defined(__NOAVX__)
     void setLikelihoodKernelAVX() {}
     void setLikelihoodKernelFMA() {}

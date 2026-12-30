@@ -941,6 +941,11 @@ void PhyloTree::initializeAllPartialLh() {
         theta_all = aligned_alloc<double>(block_size);
     if (!buffer_scale_all)
         buffer_scale_all = aligned_alloc<double>(mem_size);
+    // the automatic packet size depends on the model, unknown when setNumThreads was called
+    int old_packets = num_packets;
+    updateLikelihoodPackets();
+    if (buffer_partial_lh && num_packets != old_packets)
+        aligned_free(buffer_partial_lh);
     if (!buffer_partial_lh) {
         buffer_partial_lh = aligned_alloc<double>(getBufferPartialLhSize());
     }

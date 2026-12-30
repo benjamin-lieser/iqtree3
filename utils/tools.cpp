@@ -3122,10 +3122,14 @@ void parseArg(int argc, char *argv[], Params &params) {
             if (strcmp(argv[cnt], "--lh-packet-size") == 0) {
                 cnt++;
                 if (cnt >= argc)
-                    throw "Use --lh-packet-size <number of patterns per likelihood packet>";
-                params.lh_packet_size = convert_int(argv[cnt]);
-                if (params.lh_packet_size < 0)
-                    throw "--lh-packet-size must be non-negative";
+                    throw "Use --lh-packet-size AUTO|0|<number of patterns per likelihood packet>";
+                if (strcmp(argv[cnt], "AUTO") == 0 || strcmp(argv[cnt], "auto") == 0)
+                    params.lh_packet_size = -1;
+                else {
+                    params.lh_packet_size = convert_int(argv[cnt]);
+                    if (params.lh_packet_size < 0)
+                        throw "--lh-packet-size must be AUTO, 0 or a positive number of patterns";
+                }
                 continue;
             }
 
@@ -5846,6 +5850,8 @@ void usage_iqtree(char* argv[], bool full_command) {
     << "  --seed NUM           Random seed number, normally used for debugging purpose" << endl
     << "  --safe               Safe likelihood kernel to avoid numerical underflow" << endl
     << "  --mem NUM[G|M|%]     Maximal RAM usage in GB | MB | %" << endl
+    << "  --lh-packet-size AUTO|0|NUM  Patterns per likelihood packet (default AUTO: sized to" << endl
+    << "                       the cache for site-specific models; 0: 2 packets per thread)" << endl
     << "  --runs NUM           Number of indepedent runs (default: 1)" << endl
     << "  -v, --verbose        Verbose mode, printing more messages to screen" << endl
     << "  -V, --version        Display version number" << endl
@@ -7355,7 +7361,7 @@ void Params::setDefault() {
     lk_safe_scaling = false;
     numseq_safe_scaling = 2000;
     kernel_nonrev = false;
-    lh_packet_size = 0;
+    lh_packet_size = -1;
     print_site_lh = WSL_NONE;
     print_partition_lh = false;
     print_marginal_prob = false;

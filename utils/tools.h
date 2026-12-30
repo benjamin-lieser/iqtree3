@@ -2024,10 +2024,12 @@ public:
     bool kernel_nonrev;
 
     /**
-     * --lh-packet-size: target number of alignment patterns per likelihood packet (0 = default:
-     * 2 packets per thread). Small packets keep the per-pattern data of one packet (notably the
-     * per-pattern eigenvectors of site-specific models) in cache while every node of a traversal
-     * is computed on it.
+     * --lh-packet-size: number of alignment patterns per likelihood packet.
+     * -1 (AUTO, default): site-specific models get packets sized so that the per-pattern eigen data of
+     *     a packet fits half of a thread's share of the last-level cache, other models keep 2 packets
+     *     per thread; 0: always 2 packets per thread; N > 0: packets of about N patterns.
+     * Small packets keep the per-pattern data of one packet (notably the per-pattern eigenvectors of
+     * site-specific models) in cache while every node of a traversal is computed on it.
      */
     int lh_packet_size;
 

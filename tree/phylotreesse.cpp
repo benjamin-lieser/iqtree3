@@ -46,14 +46,101 @@ void PhyloTree::setNumThreads(int threadCount) {
         threadCount = max(aln->getNPattern()/8,(size_t)1);
     }
     this->num_threads = threadCount;
-    this->num_packets = (num_threads==1) ? 1 : (num_threads*PACKETS_PER_THREAD);
-    // --lh-packet-size: packets of about this many patterns (a multiple of the thread count, as
-    // computeBounds expects), so that the data of a packet stays in cache across the nodes of a traversal
-    size_t packet_size = Params::getInstance().lh_packet_size;
-    if (packet_size > 0 && !isSuperTree() && aln != nullptr) {
-        size_t per_wave = packet_size * num_threads;
-        size_t waves = (aln->getNPattern() + per_wave - 1) / per_wave;
-        num_packets = max(num_packets, (int)(waves * num_threads));
+    updateLikelihoodPackets();
+}
+
+/**
+ * Per-thread share of the last-level data cache in bytes: its size divided by the number of
+ * hardware threads sharing it (Linux sysfs), 0 if unknown.
+ */
+static size_t cacheBytesPerThread() {
+#if defined(__linux__)
+    size_t best_level = 0, best_share = 0;
+    for (int index = 0; index < 16; index++) {
+        string dir = "/sys/devices/system/cpu/cpu0/cache/index" + convertIntToString(index) + "/";
+        ifstream level_in(dir + "level"), type_in(dir + "type"), size_in(dir + "size"), shared_in(dir + "shared_cpu_list");
+        if (!level_in.is_open())
+            break;
+        size_t level = 0;
+        string type, size_str, shared;
+        level_in >> level;
+        type_in >> type;
+        size_in >> size_str;
+        shared_in >> shared;
+        if (type == "Instruction" || size_str.empty())
+            continue;
+        // size: e.g. 32K, 16384K, 32M
+        size_t size = strtoull(size_str.c_str(), nullptr, 10);
+        char unit = size_str.back();
+        if (unit == 'K' || unit == 'k') size *= 1024;
+        else if (unit == 'M' || unit == 'm') size *= 1024*1024;
+        else if (unit == 'G' || unit == 'g') size *= 1024*1024*1024;
+        // shared_cpu_list: e.g. 0-3,128-131
+        size_t sharing = 0;
+        stringstream ss(shared);
+        string range;
+        while (getline(ss, range, ',')) {
+            size_t dash = range.find('-');
+            if (dash == string::npos)
+                sharing++;
+            else
+                sharing += strtoul(range.substr(dash+1).c_str(), nullptr, 10) - strtoul(range.substr(0, dash).c_str(), nullptr, 10) + 1;
+        }
+        if (size > 0 && sharing > 0 && level >= best_level) {
+            best_level = level;
+            best_share = size / sharing;
+        }
+    }
+    return best_share;
+#else
+    return 0;
+#endif
+}
+
+size_t PhyloTree::getAutoPacketSize() {
+    if (!model || !site_rate || !aln || !model->isSiteSpecificModel())
+        return 0;
+    size_t eigen_bytes = model->getPatternEigenBytes();
+    if (eigen_bytes == 0)
+        return 0;
+    // working set per pattern of a two-node traversal: its eigen data plus about five partial
+    // likelihood vectors (two children, the node, the sibling, the parent)
+    size_t ncat_mix = site_rate->getNRate() * ((model_factory && model_factory->fused_mix_rate) ? 1 : model->getNMixtures());
+    size_t bytes_per_pattern = eigen_bytes + 5 * aln->num_states * ncat_mix * sizeof(double);
+    static size_t cache_share = 0;
+    static bool cache_detected = false;
+    if (!cache_detected) {
+        cache_detected = true;
+        cache_share = cacheBytesPerThread();
+        if (cache_share == 0)
+            cache_share = 1024*1024; // fallback: 1 MB per thread
+    }
+    // half of the cache share, leaving room for everything else
+    size_t vsize = max(vector_size, (size_t)1);
+    size_t packet_size = (cache_share / 2) / bytes_per_pattern;
+    packet_size = max((packet_size / vsize) * vsize, 2*vsize);
+    return packet_size;
+}
+
+void PhyloTree::updateLikelihoodPackets() {
+    // IQ-TREE default: 2 packets per thread (one with a single thread)
+    num_packets = (num_threads <= 1) ? 1 : (num_threads*PACKETS_PER_THREAD);
+    if (isSuperTree() || aln == nullptr)
+        return;
+    int option = Params::getInstance().lh_packet_size;
+    size_t packet_size = (option > 0) ? option : ((option < 0) ? getAutoPacketSize() : 0);
+    if (packet_size == 0)
+        return;
+    // packets of about packet_size patterns, a multiple of the thread count (computeBounds expects it),
+    // never fewer than the default
+    size_t threads = max(num_threads, 1);
+    size_t per_wave = packet_size * threads;
+    size_t waves = (aln->getNPattern() + per_wave - 1) / per_wave;
+    num_packets = max(num_packets, (int)(waves * threads));
+    static bool reported = false;
+    if (!reported && num_packets > (int)(threads*PACKETS_PER_THREAD) && verbose_mode >= VB_MED) {
+        reported = true;
+        cout << "Likelihood packets: " << num_packets << " of about " << packet_size << " patterns" << endl;
     }
 }
 

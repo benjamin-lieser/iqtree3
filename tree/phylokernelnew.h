@@ -1116,9 +1116,10 @@ inline void computeBounds(int threads, int packets, size_t elements, vector<size
     //It is assumed that threads divides packets evenly
     limits.reserve(packets+1);
     elements = roundUpToMultiple(elements, VectorClass::size());
-    if (Params::getInstance().lh_packet_size > 0) {
-        // --lh-packet-size: equal packets, so that every packet is small (the default waves below give
-        // the first wave 3/4 of all patterns however many packets there are); dynamic scheduling balances
+    if (packets > 2*threads) {
+        // --lh-packet-size (more packets than the default 2 per thread): equal packets, so that every
+        // packet is small (the default waves below give the first wave 3/4 of all patterns however many
+        // packets there are); dynamic scheduling balances
         size_t block_size = roundUpToMultiple((elements + packets - 1) / packets, VectorClass::size());
         for (int packet = 0; packet <= packets; packet++)
             limits.push_back(min(packet * block_size, elements));

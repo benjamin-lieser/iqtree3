@@ -97,6 +97,12 @@ public:
 	virtual int getNSiteDraws() { return 1; }
 
 	/**
+	 * @return bytes of eigen decomposition the likelihood kernel reads per alignment pattern if every
+	 * pattern has its own model (site-specific models), 0 if the decomposition is shared by all patterns
+	 */
+	virtual size_t getPatternEigenBytes() { return 0; }
+
+	/**
 	 * @return TRUE if this is a mixture model, FALSE otherwise
 	 */
 	virtual bool isMixture() { return false; }
