@@ -238,6 +238,18 @@ double PhyloTree::dotProductDoubleCall(double *x, double *y, int size) {
 }
 
 
+/**
+ * Site-specific models keep no tip vector per taxon. tip_partial_lh instead holds, per pattern and draw,
+ * the tip vector of every state (observed, ambiguous and unknown), laid out [pattern][draw][state][i],
+ * followed by the weight factors of sequence 0 for weighted posterior draws.
+ * @return number of doubles of tip_partial_lh for a site-specific model
+ */
+size_t siteModelTipTableSize(PhyloTree *tree) {
+    Alignment *aln = tree->aln;
+    size_t ntipstates = aln->STATE_UNKNOWN + 1;
+    return get_safe_upper_limit(aln->getNPattern()) * tree->getModel()->getNSiteDraws() * (ntipstates * aln->num_states + 1);
+}
+
 void PhyloTree::computeTipPartialLikelihood() {
 	if ((tip_partial_lh_computed & 1) != 0)
 		return;
@@ -253,39 +265,39 @@ void PhyloTree::computeTipPartialLikelihood() {
 	computePtnInvar();
 
     if (getModel()->isSiteSpecificModel()) {
-        // TODO: THIS NEEDS TO BE CHANGED TO USE ModelSubst::computeTipLikelihood()
-//        ModelSet *models = (ModelSet*)model;
-        // with posterior draws per pattern (MUTSEL) the tip vectors are stored per draw, like the eigenvectors
+        // Site-specific model: no tip vector per taxon (that would be nseq * patterns * draws * nstates doubles).
+        // Instead, per pattern and draw, the tip vector of every possible state, laid out
+        // [pattern][draw][state][i] so that loadSiteModelTip() (phylokernelnew.h) reads one contiguous vector
+        // per pattern: column `state` of the pattern's inverse eigenvectors for an observed state, the sums of
+        // columns for the ambiguous and unknown states, with the same arithmetic as the former per-taxon vectors.
         size_t num_draws = model->getNSiteDraws();
-        size_t nptn = aln->getNPattern(), max_nptn = ((nptn+vector_size-1)/vector_size)*vector_size, tip_block_size = max_nptn * aln->num_states * num_draws;
+        size_t nptn = aln->getNPattern(), max_nptn = ((nptn+vector_size-1)/vector_size)*vector_size;
         int nstates = aln->num_states;
-        size_t nseq = aln->getNSeq();
-        ASSERT(vector_size > 0);
-        
-        
+        int ntipstates = aln->STATE_UNKNOWN + 1;
+        ASSERT(vector_size > 0 && ntipstates > nstates);
+        // ambiguous characters
+        int ambi_aa[] = {
+            4+8, // B = N or D
+            32+64, // Z = Q or E
+            512+1024 // U = I or L
+            };
+
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static)
 #endif
-        for (int nodeid = 0; nodeid < nseq; nodeid++) {
-            auto stateRow = getConvertedSequenceByNumber(nodeid);
-            double *partial_lh = tip_partial_lh + (tip_block_size*nodeid);
-            for (size_t ptn_draw = 0; ptn_draw < max_nptn*num_draws; ptn_draw+=vector_size, partial_lh += nstates*vector_size) {
-                size_t ptn = (ptn_draw / (vector_size*num_draws)) * vector_size;
-                // compact symmetric eigenvectors (ModelSet): U^-1[i][x] = V[x][i] / w[x]
-                const double *V_ev = &model->getEigenvectors()[ptn_draw*nstates*nstates];
-                const double *w_ev = &model->getEigenvectorRowScales()[ptn_draw*nstates];
-                for (int v = 0; v < vector_size; v++) {
-                    int state = 0;
-                    if (ptn+v < nptn) {
-                        if (stateRow!=nullptr) {
-                            state = stateRow[ptn+v];
-                        } else {
-                            state = aln->at(ptn+v)[nodeid];
-                        }
-                    }
+        for (size_t ptn_draw = 0; ptn_draw < max_nptn*num_draws; ptn_draw+=vector_size) {
+            // models of a block of vector_size patterns are stored draw by draw (ModelSet::num_draws)
+            size_t ptn0 = (ptn_draw / (vector_size*num_draws)) * vector_size;
+            size_t draw = (ptn_draw / vector_size) % num_draws;
+            // compact symmetric eigenvectors (ModelSet): U^-1[i][x] = V[x][i] / w[x]
+            const double *V_ev = &model->getEigenvectors()[ptn_draw*nstates*nstates];
+            const double *w_ev = &model->getEigenvectorRowScales()[ptn_draw*nstates];
+            for (int v = 0; v < vector_size; v++) {
+                double *tip = tip_partial_lh + ((ptn0+v)*num_draws + draw)*ntipstates*nstates;
+                for (int state = 0; state < ntipstates; state++, tip += nstates) {
                     if (state < nstates) {
                         for (int i = 0; i < nstates; i++)
-                            partial_lh[(i*vector_size)+v] = V_ev[((state*nstates)+i)*vector_size+v] / w_ev[state*vector_size+v];
+                            tip[i] = V_ev[((state*nstates)+i)*vector_size+v] / w_ev[state*vector_size+v];
                     } else if (state == aln->STATE_UNKNOWN) {
                         // special treatment for unknown char
                         for (int i = 0; i < nstates; i++) {
@@ -293,74 +305,48 @@ void PhyloTree::computeTipPartialLikelihood() {
                             for (int x = 0; x < nstates; x++) {
                                 lh_unknown += V_ev[(((x*nstates)+i)*vector_size)+v] / w_ev[x*vector_size+v];
                             }
-                            partial_lh[(i*vector_size)+v] = lh_unknown;
+                            tip[i] = lh_unknown;
+                        }
+                    } else if (aln->seq_type == SEQ_DNA) {
+                        int cstate = state-nstates+1;
+                        for (int i = 0; i < nstates; i++) {
+                            double lh_ambiguous = 0.0;
+                            for (int x = 0; x < nstates; x++)
+                                if ((cstate) & (1 << x))
+                                    lh_ambiguous += V_ev[(((x*nstates)+i)*vector_size)+v] / w_ev[x*vector_size+v];
+                            tip[i] = lh_ambiguous;
+                        }
+                    } else if (aln->seq_type == SEQ_PROTEIN) {
+                        int cstate = state-nstates;
+                        for (int i = 0; i < nstates; i++) {
+                            double lh_ambiguous = 0.0;
+                            for (int x = 0; x < 11; x++)
+                                if (ambi_aa[cstate] & (1 << x))
+                                    lh_ambiguous += V_ev[(((x*nstates)+i)*vector_size)+v] / w_ev[x*vector_size+v];
+                            tip[i] = lh_ambiguous;
                         }
                     } else {
-                        double lh_ambiguous;
-                        // ambiguous characters
-                        int ambi_aa[] = {
-                            4+8, // B = N or D
-                            32+64, // Z = Q or E
-                            512+1024 // U = I or L
-                            };
-                        switch (aln->seq_type) {
-                        case SEQ_DNA:
-                            {
-                                int cstate = state-nstates+1;
-                                for (int i = 0; i < nstates; i++) {
-                                    lh_ambiguous = 0.0;
-                                    for (int x = 0; x < nstates; x++)
-                                        if ((cstate) & (1 << x))
-                                            lh_ambiguous += V_ev[(((x*nstates)+i)*vector_size)+v] / w_ev[x*vector_size+v];
-                                    partial_lh[(i*vector_size)+v] = lh_ambiguous;
-                                }
-                            }
-                            break;
-                        case SEQ_PROTEIN:
-                            //map[(unsigned char)'B'] = 4+8+19; // N or D
-                            //map[(unsigned char)'Z'] = 32+64+19; // Q or E
-                            {
-                                int cstate = state-nstates;
-                                for (int i = 0; i < nstates; i++) {
-                                    lh_ambiguous = 0.0;
-                                    for (int x = 0; x < 11; x++)
-                                        if (ambi_aa[cstate] & (1 << x))
-                                            lh_ambiguous += V_ev[(((x*nstates)+i)*vector_size)+v] / w_ev[x*vector_size+v];
-                                    partial_lh[(i*vector_size)+v] = lh_ambiguous;
-                                }
-                            }
-                            break;
-                        default:
-                            ASSERT(0);
-                            break;
-                        }
-                    }
-                    // sanity check
-    //                bool all_zero = true;
-    //                for (i = 0; i < nstates; i++)
-    //                    if (partial_lh[i] != 0) {
-    //                        all_zero = false;
-    //                        break;
-    //                    }
-    //                assert(!all_zero && "some tip_partial_lh are all zeros");
-
-                    // Weighted posterior draws (MUTSEL importance weights): the likelihood is linear in every tip
-                    // vector, so scaling the tip vector of the first sequence by num_draws * weight turns the average
-                    // over the draws (rate categories of proportion 1 / num_draws) into the weighted sum, for the
-                    // likelihood and its branch length derivatives alike
-                    if (nodeid == 0 && num_draws > 1 && aln->site_model_weighted && ptn+v < nptn) {
-                        size_t draw = (ptn_draw / vector_size) % num_draws;
-                        double factor = num_draws * aln->ptn_state_freq[ptn+v][nstates*num_draws + draw];
+                        // no ambiguous states defined for this data type (loadSiteModelTip refuses them)
                         for (int i = 0; i < nstates; i++)
-                            partial_lh[(i*vector_size)+v] *= factor;
+                            tip[i] = 0.0;
                     }
-                } // FOR v
-            } // FOR ptn
-            // NO Need to copy dummy anymore
-            // dummy values
-//            for (ptn = nptn; ptn < max_nptn; ptn++, partial_lh += nstates)
-//                memcpy(partial_lh, partial_lh-nstates, nstates*sizeof(double));
-        } // FOR nodeid
+                }
+            }
+        }
+
+        // Weighted posterior draws (MUTSEL importance weights): the likelihood is linear in every tip vector,
+        // so scaling the tip vector of the first sequence by num_draws * weight turns the average over the
+        // draws (rate categories of proportion 1 / num_draws) into the weighted sum, for the likelihood and
+        // its branch length derivatives alike. loadSiteModelTip() applies these factors to sequence 0.
+        if (num_draws > 1 && aln->site_model_weighted) {
+            double *weight_factor = tip_partial_lh + get_safe_upper_limit(nptn)*num_draws*ntipstates*nstates;
+            for (size_t ptn_draw = 0; ptn_draw < max_nptn*num_draws; ptn_draw+=vector_size) {
+                size_t ptn = (ptn_draw / (vector_size*num_draws)) * vector_size;
+                size_t draw = (ptn_draw / vector_size) % num_draws;
+                for (int v = 0; v < vector_size; v++)
+                    weight_factor[ptn_draw+v] = (ptn+v < nptn) ? num_draws * aln->ptn_state_freq[ptn+v][nstates*num_draws + draw] : 1.0;
+            }
+        }
         return;
     }
     

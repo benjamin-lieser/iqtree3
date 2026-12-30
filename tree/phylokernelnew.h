@@ -13,6 +13,78 @@
 #endif
 
 #include "phylotree.h"
+#include <type_traits>
+
+#ifndef PHYLOKERNELNEW_SITE_TIP_
+#define PHYLOKERNELNEW_SITE_TIP_
+/**
+ * Site-specific models keep no tip vector per taxon (see PhyloTree::computeTipPartialLikelihood).
+ * Load the tip vectors of leaf node_id for the block of VectorClass::size() patterns starting at ptn,
+ * all ndraws posterior draws, into dest laid out [draw][state][lane] like the former per-taxon vectors,
+ * from the per-pattern table tip_partial_lh[pattern][draw][state][i], times the draw weight factor for
+ * sequence 0 of a weighted site model.
+ */
+template <class VectorClass>
+inline void loadSiteModelTip(PhyloTree *tree, int node_id, size_t ptn, size_t ndraws, size_t nstates, double *dest) {
+    const size_t VS = VectorClass::size();
+    Alignment *aln = tree->aln;
+    const size_t nptn = aln->getNPattern();
+    const size_t ntipstates = aln->STATE_UNKNOWN + 1;
+    const char *stateRow = tree->getConvertedSequenceByNumber(node_id);
+    const double *factor = (node_id == 0 && ndraws > 1 && aln->site_model_weighted)
+        ? tree->tip_partial_lh + get_safe_upper_limit(nptn)*ndraws*ntipstates*nstates + ptn*ndraws : nullptr;
+    // per lane: tip vector of draw 0; the next draw is ntipstates*nstates further
+    const double *src[VS];
+    for (size_t v = 0; v < VS; v++) {
+        int state = 0;
+        if (ptn+v < nptn)
+            state = (stateRow != nullptr) ? stateRow[ptn+v] : aln->at(ptn+v)[node_id];
+        ASSERT((size_t)state < nstates || aln->seq_type == SEQ_DNA || aln->seq_type == SEQ_PROTEIN || state == aln->STATE_UNKNOWN);
+        src[v] = tree->tip_partial_lh + ((ptn+v)*ndraws*ntipstates + state)*nstates;
+    }
+    const size_t draw_step = ntipstates*nstates;
+    for (size_t d = 0; d < ndraws; d++, dest += nstates*VS) {
+        size_t i = 0;
+        if constexpr (std::is_same<VectorClass, Vec4d>::value) {
+            // 4x4 transposes: lane v's contiguous vector -> [state][lane]
+            const Vec4d f = factor ? Vec4d().load(factor + d*VS) : Vec4d(1.0);
+            for (; i+4 <= nstates; i += 4) {
+                Vec4d r0 = Vec4d().load(src[0] + d*draw_step + i);
+                Vec4d r1 = Vec4d().load(src[1] + d*draw_step + i);
+                Vec4d r2 = Vec4d().load(src[2] + d*draw_step + i);
+                Vec4d r3 = Vec4d().load(src[3] + d*draw_step + i);
+                Vec4d t0 = blend4d<0,4,2,6>(r0, r1);
+                Vec4d t1 = blend4d<1,5,3,7>(r0, r1);
+                Vec4d t2 = blend4d<0,4,2,6>(r2, r3);
+                Vec4d t3 = blend4d<1,5,3,7>(r2, r3);
+                Vec4d c0 = blend4d<0,1,4,5>(t0, t2);
+                Vec4d c1 = blend4d<0,1,4,5>(t1, t3);
+                Vec4d c2 = blend4d<2,3,6,7>(t0, t2);
+                Vec4d c3 = blend4d<2,3,6,7>(t1, t3);
+                if (factor) {
+                    c0 *= f; c1 *= f; c2 *= f; c3 *= f;
+                }
+                c0.store(dest + (i+0)*4);
+                c1.store(dest + (i+1)*4);
+                c2.store(dest + (i+2)*4);
+                c3.store(dest + (i+3)*4);
+            }
+        }
+        // remaining states (and other vector sizes): scalar
+        for (size_t v = 0; v < VS; v++) {
+            const double *s = src[v] + d*draw_step;
+            if (factor) {
+                const double fv = factor[d*VS+v];
+                for (size_t j = i; j < nstates; j++)
+                    dest[j*VS+v] = s[j] * fv;
+            } else {
+                for (size_t j = i; j < nstates; j++)
+                    dest[j*VS+v] = s[j];
+            }
+        }
+    }
+}
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -1398,8 +1470,11 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
         mix_addr_malign[c] = mix_addr_nstates_malign[c]*nstates;
     }
     size_t block = nstates * ncat_mix;
-    size_t tip_mem_size = max_orig_nptn * nstates * ndraws;
     size_t scale_size = SAFE_NUMERIC ? (ptn_upper-ptn_lower) * ncat_mix : (ptn_upper-ptn_lower);
+    // site-specific model: tip vectors of up to two leaves for one block of patterns, all draws
+    // (loadSiteModelTip, no per-taxon tip vectors are stored)
+    double site_tip_raw[(SITE_MODEL ? 2*ndraws*nstates : 1)*VectorClass::size() + 8];
+    VectorClass *site_tip_buf = (VectorClass*)(((uintptr_t)site_tip_raw + 63) & ~(uintptr_t)63);
 
 	double *evec = model->getEigenvectors();
     // site-specific models: compact symmetric eigenvectors, evec = V and evec_scale = the row scales w
@@ -1512,7 +1587,8 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
                     VectorClass *partial_lh = partial_lh_all;
                     if (child->node->isLeaf()) {
                         // external node
-                        const VectorClass *tip_partial_lh_child = (VectorClass*) &tip_partial_lh[(child->node->id*tip_mem_size) + (ptn*ndraws*nstates)];
+                        loadSiteModelTip<VectorClass>(this, child->node->id, ptn, ndraws, nstates, (double*)site_tip_buf);
+                        const VectorClass *tip_partial_lh_child = site_tip_buf;
                         for (size_t c = 0; c < ncat; c++) {
                             for (size_t i = 0; i < nstates; i++) {
                                 expchild[i] = exp(eval_ptr[c*eval_step+i]*len_child[c]) * tip_partial_lh_child[c*eval_step+i];
@@ -1707,8 +1783,8 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
 
         /*--------------------- TIP-TIP (cherry) case ------------------*/
 
-        double *partial_lh_left = SITE_MODEL ? &tip_partial_lh[left->node->id * tip_mem_size] : partial_lh_leaves;
-        double *partial_lh_right = SITE_MODEL ? &tip_partial_lh[right->node->id * tip_mem_size] : partial_lh_leaves + (aln->STATE_UNKNOWN+1)*block;
+        double *partial_lh_left = SITE_MODEL ? nullptr : partial_lh_leaves;
+        double *partial_lh_right = SITE_MODEL ? nullptr : partial_lh_leaves + (aln->STATE_UNKNOWN+1)*block;
 
 		// scale number must be ZERO
 	    memset(dad_branch->scale_num + (SAFE_NUMERIC ? ptn_lower*ncat_mix : ptn_lower), 0, scale_size * sizeof(UBYTE));
@@ -1727,8 +1803,10 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
             if (SITE_MODEL) {
                 VectorClass* expleft = (VectorClass*) vec_left;
                 VectorClass* expright = (VectorClass*) vec_right;
-                const VectorClass *vleft = (VectorClass*) &partial_lh_left[ptn*ndraws*nstates];
-                const VectorClass *vright = (VectorClass*) &partial_lh_right[ptn*ndraws*nstates];
+                loadSiteModelTip<VectorClass>(this, left->node->id, ptn, ndraws, nstates, (double*)site_tip_buf);
+                loadSiteModelTip<VectorClass>(this, right->node->id, ptn, ndraws, nstates, (double*)(site_tip_buf + ndraws*nstates));
+                const VectorClass *vleft = site_tip_buf;
+                const VectorClass *vright = site_tip_buf + ndraws*nstates;
                 const VectorClass *eval_ptr = (VectorClass*) &eval[ptn*ndraws*nstates];
                 VectorClass *evec_ptr = (VectorClass*) &evec[ptn*ndraws*states_square];
                 VectorClass *w_ptr = (VectorClass*) &evec_scale[ptn*ndraws*nstates];
@@ -1821,7 +1899,7 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
             right->scale_num + (SAFE_NUMERIC ? ptn_lower*ncat_mix : ptn_lower),
             scale_size * sizeof(UBYTE));
 
-        double *partial_lh_left = SITE_MODEL ? &tip_partial_lh[left->node->id * tip_mem_size] : partial_lh_leaves;
+        double *partial_lh_left = SITE_MODEL ? nullptr : partial_lh_leaves;
 
 
         double *vec_left = buffer_partial_lh_ptr + thread_buf_size * packet_id;
@@ -1838,7 +1916,8 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
             if (SITE_MODEL) {
                 VectorClass *expleft = (VectorClass*)vec_left;
                 VectorClass *expright = expleft+nstates;
-                const VectorClass *vleft = (VectorClass*)&partial_lh_left[ptn*ndraws*nstates];
+                loadSiteModelTip<VectorClass>(this, left->node->id, ptn, ndraws, nstates, (double*)site_tip_buf);
+                const VectorClass *vleft = site_tip_buf;
                 const VectorClass *eval_ptr = (VectorClass*) &eval[ptn*ndraws*nstates];
                 VectorClass *evec_ptr = (VectorClass*) &evec[ptn*ndraws*states_square];
                 VectorClass *w_ptr = (VectorClass*) &evec_scale[ptn*ndraws*nstates];
@@ -2146,7 +2225,9 @@ void PhyloTree::computeLikelihoodBufferGenericSIMD(PhyloNeighbor *dad_branch, Ph
 
     if (dad->isLeaf()) {
         // special treatment for TIP-INTERNAL NODE case
-        double *tip_partial_lh_node = &tip_partial_lh[dad->id * max_orig_nptn * nstates * ndraws];
+        // site-specific model: tip vectors of dad for one block of patterns, all draws
+        double site_tip_raw[(SITE_MODEL ? ndraws*nstates : 1)*VectorClass::size() + 8];
+        VectorClass *site_tip_buf = (VectorClass*)(((uintptr_t)site_tip_raw + 63) & ~(uintptr_t)63);
         double *vec_tip = buffer_partial_lh_ptr + tip_block * VectorClass::size() * packet_id;
         auto stateRow = this->getConvertedSequenceByNumber(dad->id);
         auto unknown  = aln->STATE_UNKNOWN;
@@ -2183,7 +2264,8 @@ void PhyloTree::computeLikelihoodBufferGenericSIMD(PhyloNeighbor *dad_branch, Ph
             }
             VectorClass *lh_tip;
             if (SITE_MODEL) {
-                lh_tip = (VectorClass*)&tip_partial_lh_node[ptn*ndraws*nstates];
+                loadSiteModelTip<VectorClass>(this, dad->id, ptn, ndraws, nstates, (double*)site_tip_buf);
+                lh_tip = site_tip_buf;
             }
             for (size_t c = 0; c < ncat_mix; c++) {
                 if (!SITE_MODEL) {
@@ -2767,7 +2849,6 @@ double PhyloTree::computeLikelihoodBranchGenericSIMD(PhyloNeighbor *dad_branch, 
     size_t orig_nptn = aln->size();
     size_t max_orig_nptn = roundUpToMultiple(orig_nptn, VectorClass::size());
     size_t nptn = max_orig_nptn+model_factory->unobserved_ptns.size();
-    size_t tip_mem_size = max_orig_nptn * nstates * ndraws;
     ASCType ASC_type = model_factory->getASC();
     bool ASC_Holder = (ASC_type == ASC_VARIANT_MISSING || ASC_type == ASC_INFORMATIVE_MISSING);
     bool ASC_Lewis = (ASC_type == ASC_VARIANT || ASC_type == ASC_INFORMATIVE);
@@ -2858,7 +2939,7 @@ double PhyloTree::computeLikelihoodBranchGenericSIMD(PhyloNeighbor *dad_branch, 
 //    	double *partial_lh_node = aligned_alloc<double>((aln->STATE_UNKNOWN+1)*block);
         double *partial_lh_node;
         if (SITE_MODEL)
-            partial_lh_node = &tip_partial_lh[dad->id * tip_mem_size];
+            partial_lh_node = nullptr; // tip vectors are loaded per pattern block (loadSiteModelTip)
         else {
             partial_lh_node = buffer_partial_lh_ptr;
             buffer_partial_lh_ptr += get_safe_upper_limit((aln->STATE_UNKNOWN+1)*block);
@@ -2925,12 +3006,19 @@ double PhyloTree::computeLikelihoodBranchGenericSIMD(PhyloNeighbor *dad_branch, 
                 computePartialLikelihood(*it, ptn_lower, ptn_upper, packet_id);
             }
             double *vec_tip = buffer_partial_lh_ptr + block*VectorClass::size() * packet_id;
+            // site-specific model: tip vectors of dad for one block of patterns, all draws (per thread)
+            double site_tip_raw[(SITE_MODEL ? ndraws*nstates : 1)*VectorClass::size() + 8];
+            VectorClass *site_tip_buf = (VectorClass*)(((uintptr_t)site_tip_raw + 63) & ~(uintptr_t)63);
 
             for (size_t ptn = ptn_lower; ptn < ptn_upper; ptn+=VectorClass::size()) {
                 VectorClass lh_ptn(0.0);
                 VectorClass *lh_cat = (VectorClass*)(_pattern_lh_cat + (ptn*ncat_mix));
                 VectorClass *partial_lh_dad = (VectorClass*)(dad_branch->partial_lh + (ptn*block));
-                VectorClass *lh_node = SITE_MODEL ? (VectorClass*)&partial_lh_node[ptn*ndraws*nstates] : (VectorClass*)vec_tip;
+                VectorClass *lh_node = (VectorClass*)vec_tip;
+                if (SITE_MODEL) {
+                    loadSiteModelTip<VectorClass>(this, dad->id, ptn, ndraws, nstates, (double*)site_tip_buf);
+                    lh_node = site_tip_buf;
+                }
 
                 if (SITE_MODEL) {
                     // site-specific model
