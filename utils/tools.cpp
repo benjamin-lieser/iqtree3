@@ -4620,7 +4620,7 @@ void parseArg(int argc, char *argv[], Params &params) {
             }
 
             if (strcmp(argv[cnt], "--weighted-perturbation") == 0 || strcmp(argv[cnt], "-weighted-perturbation") == 0) {
-                // optional value true|false|on|off|1|0, the bare flag means true (the default)
+                // optional value true|false|on|off|1|0, the bare flag means true
                 params.weightedPerturbation = true;
                 if (cnt + 1 < argc) {
                     string val = argv[cnt + 1];
@@ -5862,7 +5862,7 @@ void usage_iqtree(char* argv[], bool full_command) {
     << "  --perturb NUM        Perturbation strength for randomized NNI (default: 0.5)" << endl
     << "  --weighted-perturbation true|false  If the initial parsimony trees agree (mean" << endl
     << "                       RF < 0.12), perturb short branches preferentially with" << endl
-    << "                       strength 0.2, else as --perturb (default: true; off" << endl
+    << "                       strength 0.2, else as --perturb (default: false; off" << endl
     << "                       if --perturb is given)" << endl
     << "  --radius NUM         Radius for parsimony SPR search (default: 6)" << endl
     << "  --allnni             Perform more thorough NNI search (default: OFF)" << endl
@@ -7376,7 +7376,7 @@ void Params::setDefault() {
     new_heuristic = true;
     iteration_multiple = 1;
     initPS = 0.5;
-    weightedPerturbation = true;
+    weightedPerturbation = false;
     persGiven = false;
 #ifdef USING_PLL
     pll = true;

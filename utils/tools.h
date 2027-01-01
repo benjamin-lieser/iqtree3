@@ -766,8 +766,8 @@ public:
 	double initPS;
 
     /**
-     * weighted perturbation (default on; --weighted-perturbation false or an explicit -pers turns
-     * it off): if the initial parsimony trees agree (mean normalised RF distance < 0.12), perturb
+     * weighted perturbation (off by default; --weighted-perturbation turns it on, an explicit -pers
+     * turns it off): if the initial parsimony trees agree (mean normalised RF distance < 0.12), perturb
      * with the hyper branch weighting at strength 0.2, otherwise with the uniform perturbation at
      * -pers. See IQTree::applyWPRFRule and IQTree::doWeightedNNIs.
      */
